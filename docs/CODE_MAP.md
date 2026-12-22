@@ -27,12 +27,14 @@ crates/
       plan.rs               # SortPlan, конфликты, ask-resolve
       journal.rs            # OperationRecord, recovery
       execute.rs            # выполнение плана, backup, прогресс
-      undo.rs               # безопасный откат
+      undo.rs               # безопасный откат, undo_block_reason
   sorter-app/               # Slint-приложение
-    ui/app.slint            # окно, 5 вкладок; «Сортировка» реализована
+    ui/app.slint            # окно, 5 вкладок: «Сортировка», «Настройки», «Журнал»; «Обзор»/«Поиск» — заглушки
     src/main.rs             # точка входа
-    src/controller.rs       # AppState, потоки, Timer, команды UI
+    src/controller.rs       # AppState, потоки, Timer, команды UI, диалог подтверждения
     src/i18n.rs             # RU/EN словари, тест паритета
+    src/journal_view.rs     # форматирование журнала: статусы, счётчики, причины, итог отката (+ тесты)
+    src/settings_form.rs    # разбор шаблонов/чисел, проверка языка имён в датированных подпапках (+ тесты)
     i18n/ru.json, en.json
 docs/                       # требования, дизайн, статус, roadmap, разработка
 docs/assets/                # скриншоты для README
@@ -44,23 +46,24 @@ scripts/msvc-link.cmd       # локальный MSVC-wrapper (см. DEVELOPMENT
 ```text
 UI (Slint callbacks)
   → controller.rs (UI-поток, Rc<RefCell<AppState>>)
-    → std::thread + mpsc (Job: анализ / выполнение)
+    → std::thread + mpsc (Job: анализ / выполнение / откат)
       → sorter-core (scan → plan → execute → journal / undo)
         → файловая система, config.json, journal/, backups/
-      ← события: PlanDone / Progress / ExecuteDone
-  ← Slint Timer 50 мс (только при активной задаче)
+      ← события: PlanDone / Progress / ExecuteDone / UndoDone
+  ← Slint Timer 50 мс (активная задача или отложенное сохранение настроек)
   → обновление свойств и моделей Slint
 ```
 
 - Анализ: `build_plan` → `SortPlan` (элементы, вложения, конфликты, сводка).
 - Выполнение: `execute_plan` пишет журнал до каждого перемещения (`moving` → действие → `moved`), делает backup вытесненной цели при `overwrite`, поддерживает отмену.
-- Откат: `undo_operation` идёт в обратном порядке и проверяет `target_missing`, `source_exists`, `type_changed`, `modified_after_move` (размер, mtime, SHA-256).
+- Откат: `undo_operation` идёт в обратном порядке и проверяет `target_missing`, `source_exists`, `type_changed`, `modified_after_move` (размер, mtime, SHA-256); `undo_block_reason` заранее отвечает, можно ли откатывать операцию.
+- Настройки: изменения сразу применяются к `config.json` в памяти; текстовые поля (шаблоны, лимиты) сохраняются с задержкой 400 мс после последнего ввода, при закрытии окна/смене папки/вкладки изменения сбрасываются на диск принудительно. Невалидный ввод показывает ошибку и откатывает поле к последнему сохранённому значению.
 - При старте `Journal::recover_running()` сверяет незавершённые операции с файловой системой.
 
 ## Ключевые инварианты
 
 - Только перемещение, без удаления пользовательских файлов; перезапись сохраняет старый файл в `backups/<op_id>/`.
-- Перед реальными операциями — план и подтверждение.
+- Перед реальными операциями — план и подтверждение; откат и разрешение Program Files — только через диалог подтверждения.
 - Системные каталоги блокируются в ядре; Program Files — только явное `allow_program_files`.
 - Временные файлы следуют за постоянным; сироты пропускаются.
 - Папки с именем ровно из 4 цифр (`YYYY`) считаются контейнерами дат и не перемещаются.

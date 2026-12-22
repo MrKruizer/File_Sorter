@@ -4,6 +4,8 @@ slint::include_modules!();
 
 mod controller;
 mod i18n;
+mod journal_view;
+mod settings_form;
 
 use controller::Controller;
 use std::rc::Rc;

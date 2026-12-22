@@ -4,12 +4,13 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use slint::{ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel, Weak};
 use sorter_core::classify::FileType;
 use sorter_core::config::{
-    load_config, save_config, AppConfig, ConfigNotice, ConflictPolicy, FolderSettings, UiLanguage,
+    load_config, save_config, AppConfig, ConfigNotice, ConflictPolicy, DateSource, FolderLanguage,
+    FolderSettings, UiLanguage,
 };
 use sorter_core::error::CoreError;
 use sorter_core::execute::{execute_plan, ExecProgress};
@@ -20,28 +21,55 @@ use sorter_core::plan::{
     build_plan, ConflictChoice, PlanSkipReason, PlanSummary, Resolution, SortPlan,
 };
 use sorter_core::scan::{EntryKind, SkipReason};
+use sorter_core::undo::{undo_block_reason, undo_operation};
 
 use crate::i18n::{apply_language, policy_labels, Language, Strings};
-use crate::{AppWindow, PlanRow};
+use crate::journal_view::{
+    format_timestamp, format_undo_result, item_status, operation_counts_text, operation_title,
+    operation_tone, reason_label, undo_block_label,
+};
+use crate::settings_form::{
+    folder_has_other_language_folders, format_globs, parse_globs, parse_number,
+};
+use crate::{AppWindow, JournalItemRow, JournalRow, PlanRow};
 
 const MAX_PLAN_ROWS: usize = 300;
+const MAX_JOURNAL_ROWS: usize = 500;
+const SETTINGS_SAVE_DELAY: Duration = Duration::from_millis(400);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum JobKind {
     Analyze,
     Execute,
+    Undo,
 }
 
 enum WorkerEvent {
     PlanDone(Result<SortPlan, CoreError>),
     Progress(ExecProgress),
     ExecuteDone(Result<OperationRecord, CoreError>),
+    UndoDone(Result<OperationRecord, CoreError>),
+}
+
+#[derive(Default)]
+struct SettingsErrors {
+    include: Option<String>,
+    exclude: Option<String>,
+    max_size: Option<String>,
+    max_text: Option<String>,
+}
+
+enum ConfirmAction {
+    AllowProgramFiles,
+    Undo { op_id: String },
+    RemoveFolder { path: PathBuf },
 }
 
 struct AppState {
     paths: DataPaths,
     guard: PathGuard,
     config: AppConfig,
+    saved_config: AppConfig,
     language: Language,
     selected: Option<PathBuf>,
     plan: Option<Arc<SortPlan>>,
@@ -53,6 +81,23 @@ struct AppState {
     progress_total: usize,
     progress_current: Option<String>,
     result: Option<(String, i32)>,
+    // Settings tab
+    settings_general: bool,
+    settings_errors: SettingsErrors,
+    settings_dirty: bool,
+    settings_dirty_since: Option<Instant>,
+    settings_saved_note: bool,
+    settings_save_error: Option<String>,
+    lang_mismatch: bool,
+    // Modal confirmation (Program Files, undo, remove folder)
+    confirm: Option<ConfirmAction>,
+    // Journal tab
+    journal: Journal,
+    operations: Vec<OperationRecord>,
+    journal_filter_key: Option<String>,
+    journal_selected_id: Option<String>,
+    journal_result: Option<(String, i32)>,
+    journal_error: Option<String>,
 }
 
 pub struct Controller {
@@ -127,23 +172,42 @@ impl Controller {
             Some((text, kind))
         };
         let (tx, rx) = mpsc::channel();
+        let saved_config = config.clone();
+        let mut state = AppState {
+            paths,
+            guard,
+            config,
+            saved_config,
+            language,
+            selected,
+            plan: None,
+            job: None,
+            cancel: None,
+            tx,
+            rx,
+            progress_done: 0,
+            progress_total: 0,
+            progress_current: None,
+            result,
+            settings_general: false,
+            settings_errors: SettingsErrors::default(),
+            settings_dirty: false,
+            settings_dirty_since: None,
+            settings_saved_note: false,
+            settings_save_error: None,
+            lang_mismatch: false,
+            confirm: None,
+            journal,
+            operations: Vec::new(),
+            journal_filter_key: None,
+            journal_selected_id: None,
+            journal_result: None,
+            journal_error: None,
+        };
+        reload_journal(&mut state);
+        update_lang_mismatch(&mut state);
         Self {
-            state: Rc::new(RefCell::new(AppState {
-                paths,
-                guard,
-                config,
-                language,
-                selected,
-                plan: None,
-                job: None,
-                cancel: None,
-                tx,
-                rx,
-                progress_done: 0,
-                progress_total: 0,
-                progress_current: None,
-                result,
-            })),
+            state: Rc::new(RefCell::new(state)),
             timer: Rc::new(Timer::default()),
         }
     }
@@ -152,13 +216,15 @@ impl Controller {
         {
             let state = self.state.borrow();
             apply_language(app, state.language);
+            sync_settings_text(app, &state);
         }
         self.refresh(app);
 
         let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
         app.on_tab_selected(move |index| {
             if let Some(app) = weak.upgrade() {
-                app.set_active_tab(index);
+                ctrl.switch_tab(&app, index);
             }
         });
 
@@ -225,10 +291,192 @@ impl Controller {
                 ctrl.resolve_conflict(&app, choice, apply_all);
             }
         });
+
+        // Settings tab
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        app.on_settings_folder_selected(move |index| {
+            if let Some(app) = weak.upgrade() {
+                ctrl.select_folder(&app, index.max(0) as usize);
+            }
+        });
+
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        app.on_settings_general_selected(move || {
+            if let Some(app) = weak.upgrade() {
+                ctrl.select_general_settings(&app);
+            }
+        });
+
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        app.on_settings_date_selected(move |index| {
+            if let Some(app) = weak.upgrade() {
+                ctrl.settings_date_selected(&app, index);
+            }
+        });
+
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        app.on_settings_move_subfolders_toggled(move || {
+            if let Some(app) = weak.upgrade() {
+                ctrl.settings_move_subfolders_toggled(&app);
+            }
+        });
+
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        app.on_settings_include_changed(move |text| {
+            if let Some(app) = weak.upgrade() {
+                ctrl.settings_glob_changed(&app, true, text.as_str());
+            }
+        });
+
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        app.on_settings_exclude_changed(move |text| {
+            if let Some(app) = weak.upgrade() {
+                ctrl.settings_glob_changed(&app, false, text.as_str());
+            }
+        });
+
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        app.on_settings_index_content_toggled(move || {
+            if let Some(app) = weak.upgrade() {
+                ctrl.settings_index_content_toggled(&app);
+            }
+        });
+
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        app.on_settings_max_size_changed(move |text| {
+            if let Some(app) = weak.upgrade() {
+                ctrl.settings_number_changed(&app, true, text.as_str());
+            }
+        });
+
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        app.on_settings_max_text_changed(move |text| {
+            if let Some(app) = weak.upgrade() {
+                ctrl.settings_number_changed(&app, false, text.as_str());
+            }
+        });
+
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        app.on_settings_folder_lang_selected(move |index| {
+            if let Some(app) = weak.upgrade() {
+                ctrl.settings_folder_lang_selected(&app, index);
+            }
+        });
+
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        app.on_settings_reset(move || {
+            if let Some(app) = weak.upgrade() {
+                ctrl.settings_reset(&app);
+            }
+        });
+
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        app.on_settings_remove_requested(move || {
+            if let Some(app) = weak.upgrade() {
+                ctrl.settings_remove_requested(&app);
+            }
+        });
+
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        app.on_settings_program_files_requested(move || {
+            if let Some(app) = weak.upgrade() {
+                ctrl.settings_program_files_requested(&app);
+            }
+        });
+
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        app.on_language_selected(move |index| {
+            if let Some(app) = weak.upgrade() {
+                ctrl.language_selected(&app, index);
+            }
+        });
+
+        // Journal tab
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        app.on_journal_filter_selected(move |index| {
+            if let Some(app) = weak.upgrade() {
+                ctrl.journal_filter_selected(&app, index);
+            }
+        });
+
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        app.on_journal_refresh(move || {
+            if let Some(app) = weak.upgrade() {
+                ctrl.journal_refresh(&app);
+            }
+        });
+
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        app.on_journal_selected(move |index| {
+            if let Some(app) = weak.upgrade() {
+                ctrl.journal_selected(&app, index);
+            }
+        });
+
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        app.on_journal_undo_requested(move || {
+            if let Some(app) = weak.upgrade() {
+                ctrl.journal_undo_requested(&app);
+            }
+        });
+
+        // Confirmation overlay
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        app.on_confirm_accept(move || {
+            if let Some(app) = weak.upgrade() {
+                ctrl.confirm_accept(&app);
+            }
+        });
+
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        app.on_confirm_dismiss(move || {
+            if let Some(app) = weak.upgrade() {
+                ctrl.confirm_dismiss(&app);
+            }
+        });
+
+        // Flush a debounced settings edit before the window closes.
+        let state = Rc::clone(&self.state);
+        app.window().on_close_requested(move || {
+            flush_settings_save(&mut state.borrow_mut());
+            slint::CloseRequestResponse::HideWindow
+        });
     }
 
     fn refresh(&self, app: &AppWindow) {
         refresh_all(app, &self.state.borrow());
+    }
+
+    fn switch_tab(&self, app: &AppWindow, index: i32) {
+        {
+            let mut state = self.state.borrow_mut();
+            flush_settings_save(&mut state);
+            app.set_active_tab(index);
+            if index == 4 {
+                reload_journal(&mut state);
+            }
+        }
+        self.refresh(app);
     }
 
     fn toggle_language(&self, app: &AppWindow) {
@@ -244,28 +492,67 @@ impl Controller {
         self.refresh(app);
     }
 
+    fn language_selected(&self, app: &AppWindow, index: i32) {
+        let next = if index == 1 {
+            Language::En
+        } else {
+            Language::Ru
+        };
+        {
+            let mut state = self.state.borrow_mut();
+            if state.language == next {
+                return;
+            }
+            state.language = next;
+            state.config.ui.language = UiLanguage::from(next);
+            flush_settings_save(&mut state);
+            persist(&mut state);
+        }
+        apply_language(app, next);
+        self.refresh(app);
+    }
+
     fn select_folder(&self, app: &AppWindow, index: usize) {
         {
             let mut state = self.state.borrow_mut();
+            flush_settings_save(&mut state);
             let folders = saved_folders(&state.config);
             let Some(path) = folders.get(index).cloned() else {
                 return;
             };
-            if state
+            state.settings_general = false;
+            let same = state
                 .selected
                 .as_ref()
-                .is_some_and(|current| path_key(current) == path_key(&path))
-            {
-                return;
+                .is_some_and(|current| path_key(current) == path_key(&path));
+            if !same {
+                state.selected = Some(path.clone());
+                state.plan = None;
+                state.result = None;
+                state.progress_done = 0;
+                state.progress_total = 0;
+                state.progress_current = None;
+                state.config.ui.last_folder = Some(path);
+                persist(&mut state);
             }
-            state.selected = Some(path.clone());
-            state.plan = None;
-            state.result = None;
-            state.progress_done = 0;
-            state.progress_total = 0;
-            state.progress_current = None;
-            state.config.ui.last_folder = Some(path);
-            persist(&mut state);
+            state.settings_errors = SettingsErrors::default();
+            state.settings_saved_note = false;
+            state.settings_save_error = None;
+            state.journal_result = None;
+            update_lang_mismatch(&mut state);
+        }
+        sync_settings_text(app, &self.state.borrow());
+        self.refresh(app);
+    }
+
+    fn select_general_settings(&self, app: &AppWindow) {
+        {
+            let mut state = self.state.borrow_mut();
+            flush_settings_save(&mut state);
+            state.settings_general = true;
+            state.settings_errors = SettingsErrors::default();
+            state.settings_saved_note = false;
+            state.settings_save_error = None;
         }
         self.refresh(app);
     }
@@ -273,6 +560,7 @@ impl Controller {
     fn add_folder(&self, app: &AppWindow, path_text: &str) {
         {
             let mut state = self.state.borrow_mut();
+            flush_settings_save(&mut state);
             let s = Strings::load(state.language);
             let trimmed = path_text.trim();
             if trimmed.is_empty() {
@@ -288,17 +576,23 @@ impl Controller {
                 } else {
                     state.config.ensure_folder(&path);
                     state.selected = Some(path.clone());
+                    state.settings_general = false;
+                    state.settings_errors = SettingsErrors::default();
+                    state.settings_saved_note = false;
+                    state.settings_save_error = None;
                     state.plan = None;
                     state.result = None;
                     state.progress_done = 0;
                     state.progress_total = 0;
                     state.progress_current = None;
                     state.config.ui.last_folder = Some(path);
-                    app.set_new_folder_path(SharedString::default());
+                    update_lang_mismatch(&mut state);
                     persist(&mut state);
+                    app.set_new_folder_path(SharedString::default());
                 }
             }
         }
+        sync_settings_text(app, &self.state.borrow());
         self.refresh(app);
     }
 
@@ -309,7 +603,6 @@ impl Controller {
                 return;
             };
             let policy = policy_from_index(index);
-            let s = Strings::load(state.language);
             let changed = {
                 let settings = state.config.ensure_folder(&path);
                 if settings.conflict_policy != policy {
@@ -320,14 +613,11 @@ impl Controller {
                 }
             };
             if changed {
-                if state.plan.is_some() {
-                    state.plan = None;
-                    state.result = Some((s.text("sort_policy_changed"), 2));
-                    state.progress_done = 0;
-                    state.progress_total = 0;
-                    state.progress_current = None;
+                invalidate_plan(&mut state, "sort_policy_changed");
+                if persist(&mut state) {
+                    state.settings_saved_note = true;
+                    state.settings_save_error = None;
                 }
-                persist(&mut state);
             }
         }
         self.refresh(app);
@@ -339,6 +629,7 @@ impl Controller {
             if state.job.is_some() {
                 return;
             }
+            flush_settings_save(&mut state);
             let Some(path) = state.selected.clone() else {
                 return;
             };
@@ -392,6 +683,7 @@ impl Controller {
             if state.job.is_some() {
                 return;
             }
+            flush_settings_save(&mut state);
             let Some(plan) = state.plan.clone() else {
                 return;
             };
@@ -476,6 +768,415 @@ impl Controller {
         self.refresh(app);
     }
 
+    // ----- Settings tab -------------------------------------------------
+
+    fn settings_date_selected(&self, app: &AppWindow, index: i32) {
+        {
+            let mut state = self.state.borrow_mut();
+            if state.job.is_some() {
+                return;
+            }
+            let Some(path) = state.selected.clone() else {
+                return;
+            };
+            let date_source = match index {
+                1 => DateSource::Created,
+                2 => DateSource::Accessed,
+                3 => DateSource::Exif,
+                _ => DateSource::Modified,
+            };
+            let changed = {
+                let settings = state.config.ensure_folder(&path);
+                if settings.date_source != date_source {
+                    settings.date_source = date_source;
+                    true
+                } else {
+                    false
+                }
+            };
+            if changed {
+                invalidate_plan(&mut state, "sort_settings_changed");
+                if persist(&mut state) {
+                    state.settings_saved_note = true;
+                }
+            }
+        }
+        self.refresh(app);
+    }
+
+    fn settings_move_subfolders_toggled(&self, app: &AppWindow) {
+        {
+            let mut state = self.state.borrow_mut();
+            if state.job.is_some() {
+                return;
+            }
+            let Some(path) = state.selected.clone() else {
+                return;
+            };
+            {
+                let settings = state.config.ensure_folder(&path);
+                settings.move_subfolders = !settings.move_subfolders;
+            }
+            invalidate_plan(&mut state, "sort_settings_changed");
+            if persist(&mut state) {
+                state.settings_saved_note = true;
+            }
+        }
+        self.refresh(app);
+    }
+
+    fn settings_glob_changed(&self, app: &AppWindow, include: bool, text: &str) {
+        let needs_timer = {
+            let mut state = self.state.borrow_mut();
+            if state.job.is_some() {
+                return;
+            }
+            apply_glob_edit(&mut state, include, text);
+            state.settings_dirty
+        };
+        if needs_timer && !self.timer.running() {
+            self.start_timer(app);
+        }
+        self.refresh(app);
+    }
+
+    fn settings_index_content_toggled(&self, app: &AppWindow) {
+        {
+            let mut state = self.state.borrow_mut();
+            if state.job.is_some() {
+                return;
+            }
+            let Some(path) = state.selected.clone() else {
+                return;
+            };
+            {
+                let settings = state.config.ensure_folder(&path);
+                settings.search.index_content = !settings.search.index_content;
+            }
+            if persist(&mut state) {
+                state.settings_saved_note = true;
+            }
+        }
+        self.refresh(app);
+    }
+
+    fn settings_number_changed(&self, app: &AppWindow, size: bool, text: &str) {
+        let needs_timer = {
+            let mut state = self.state.borrow_mut();
+            if state.job.is_some() {
+                return;
+            }
+            apply_number_edit(&mut state, size, text);
+            state.settings_dirty
+        };
+        if needs_timer && !self.timer.running() {
+            self.start_timer(app);
+        }
+        self.refresh(app);
+    }
+
+    fn settings_folder_lang_selected(&self, app: &AppWindow, index: i32) {
+        {
+            let mut state = self.state.borrow_mut();
+            if state.job.is_some() {
+                return;
+            }
+            let Some(path) = state.selected.clone() else {
+                return;
+            };
+            let language = folder_language_from_index(index);
+            let changed = {
+                let settings = state.config.ensure_folder(&path);
+                if settings.folder_language != language {
+                    settings.folder_language = language;
+                    true
+                } else {
+                    false
+                }
+            };
+            if changed {
+                invalidate_plan(&mut state, "sort_settings_changed");
+                if persist(&mut state) {
+                    state.settings_saved_note = true;
+                }
+            }
+            update_lang_mismatch(&mut state);
+        }
+        self.refresh(app);
+    }
+
+    fn settings_reset(&self, app: &AppWindow) {
+        {
+            let mut state = self.state.borrow_mut();
+            if state.job.is_some() {
+                return;
+            }
+            let Some(path) = state.selected.clone() else {
+                return;
+            };
+            state.settings_dirty = false;
+            state.settings_dirty_since = None;
+            state
+                .config
+                .folders
+                .insert(path_key(&path), FolderSettings::new(&path));
+            state.settings_errors = SettingsErrors::default();
+            state.settings_save_error = None;
+            invalidate_plan(&mut state, "sort_settings_changed");
+            let ok = persist(&mut state);
+            state.settings_saved_note = ok;
+            update_lang_mismatch(&mut state);
+        }
+        sync_settings_text(app, &self.state.borrow());
+        self.refresh(app);
+    }
+
+    fn settings_remove_requested(&self, app: &AppWindow) {
+        {
+            let mut state = self.state.borrow_mut();
+            if state.job.is_some() {
+                return;
+            }
+            let Some(path) = state.selected.clone() else {
+                return;
+            };
+            let s = Strings::load(state.language);
+            let message = s.format(
+                "confirm_remove_folder_message",
+                &[("path", &path.to_string_lossy())],
+            );
+            show_confirm(
+                app,
+                &s.text("confirm_remove_folder_title"),
+                &message,
+                &s.text("confirm_remove_folder_ok"),
+                &s.text("confirm_cancel"),
+            );
+            state.confirm = Some(ConfirmAction::RemoveFolder { path });
+        }
+        self.refresh(app);
+    }
+
+    fn settings_program_files_requested(&self, app: &AppWindow) {
+        {
+            let mut state = self.state.borrow_mut();
+            if state.job.is_some() {
+                return;
+            }
+            let Some(path) = state.selected.clone() else {
+                return;
+            };
+            let allow = state
+                .config
+                .folder(&path)
+                .map(|settings| settings.allow_program_files)
+                .unwrap_or(false);
+            let s = Strings::load(state.language);
+            if allow {
+                if let Some(settings) = state.config.folder_mut(&path) {
+                    settings.allow_program_files = false;
+                }
+                invalidate_plan(&mut state, "sort_settings_changed");
+                if persist(&mut state) {
+                    state.settings_saved_note = true;
+                }
+            } else {
+                let overridable =
+                    matches!(state.guard.check(&path, false), Err(block) if block.overridable);
+                if !overridable {
+                    return;
+                }
+                show_confirm(
+                    app,
+                    &s.text("confirm_program_files_title"),
+                    &s.text("confirm_program_files_message"),
+                    &s.text("confirm_program_files_ok"),
+                    &s.text("confirm_cancel"),
+                );
+                state.confirm = Some(ConfirmAction::AllowProgramFiles);
+            }
+        }
+        self.refresh(app);
+    }
+
+    // ----- Journal tab --------------------------------------------------
+
+    fn journal_filter_selected(&self, app: &AppWindow, index: i32) {
+        {
+            let mut state = self.state.borrow_mut();
+            if state.job.is_some() {
+                return;
+            }
+            let paths = journal_filter_paths(&state.operations);
+            state.journal_filter_key = paths
+                .get(index.max(0) as usize)
+                .and_then(|path| path.as_ref().map(|path| simple_key(path)));
+            state.journal_result = None;
+            normalize_journal_selection(&mut state);
+        }
+        self.refresh(app);
+    }
+
+    fn journal_refresh(&self, app: &AppWindow) {
+        {
+            let mut state = self.state.borrow_mut();
+            reload_journal(&mut state);
+            state.journal_result = None;
+        }
+        self.refresh(app);
+    }
+
+    fn journal_selected(&self, app: &AppWindow, index: i32) {
+        {
+            let mut state = self.state.borrow_mut();
+            if state.job.is_some() {
+                return;
+            }
+            let ids: Vec<String> = filtered_journal_ops(&state)
+                .iter()
+                .map(|op| op.id.clone())
+                .collect();
+            if let Some(id) = ids.get(index.max(0) as usize) {
+                state.journal_selected_id = Some(id.clone());
+                state.journal_result = None;
+            }
+        }
+        self.refresh(app);
+    }
+
+    fn journal_undo_requested(&self, app: &AppWindow) {
+        {
+            let mut state = self.state.borrow_mut();
+            if state.job.is_some() {
+                return;
+            }
+            let Some(id) = state.journal_selected_id.clone() else {
+                return;
+            };
+            let Some(op) = state.operations.iter().find(|op| op.id == id).cloned() else {
+                return;
+            };
+            let s = Strings::load(state.language);
+            if let Some(reason) = undo_block_reason(&op) {
+                state.journal_result = Some((undo_block_label(&s, reason), 3));
+            } else {
+                let eligible = op
+                    .items
+                    .iter()
+                    .filter(|item| {
+                        item.state == ItemState::Moved
+                            || (item.state == ItemState::Undone
+                                && item
+                                    .attachments
+                                    .iter()
+                                    .any(|attachment| attachment.state == ItemState::Moved))
+                    })
+                    .count();
+                let message = s.format(
+                    "confirm_undo_message",
+                    &[
+                        ("n", &eligible.to_string()),
+                        ("folder", &op.parent.to_string_lossy()),
+                    ],
+                );
+                show_confirm(
+                    app,
+                    &s.text("confirm_undo_title"),
+                    &message,
+                    &s.text("confirm_undo_ok"),
+                    &s.text("confirm_undo_cancel"),
+                );
+                state.confirm = Some(ConfirmAction::Undo { op_id: id });
+            }
+        }
+        self.refresh(app);
+    }
+
+    // ----- Confirmation overlay ----------------------------------------
+
+    fn confirm_accept(&self, app: &AppWindow) {
+        app.set_confirm_visible(false);
+        let spawned = {
+            let mut state = self.state.borrow_mut();
+            let Some(action) = state.confirm.take() else {
+                return;
+            };
+            match action {
+                ConfirmAction::AllowProgramFiles => {
+                    if let Some(path) = state.selected.clone() {
+                        if let Some(settings) = state.config.folder_mut(&path) {
+                            settings.allow_program_files = true;
+                        }
+                        invalidate_plan(&mut state, "sort_settings_changed");
+                        if persist(&mut state) {
+                            state.settings_saved_note = true;
+                        }
+                    }
+                    false
+                }
+                ConfirmAction::RemoveFolder { path } => {
+                    state.settings_dirty = false;
+                    state.settings_dirty_since = None;
+                    state.config.remove_folder(&path);
+                    let folders = saved_folders(&state.config);
+                    let next = folders.first().cloned();
+                    state.selected = next.clone();
+                    state.config.ui.last_folder = next;
+                    state.plan = None;
+                    state.result = None;
+                    state.progress_done = 0;
+                    state.progress_total = 0;
+                    state.progress_current = None;
+                    state.settings_general = false;
+                    state.settings_errors = SettingsErrors::default();
+                    state.settings_saved_note = false;
+                    state.settings_save_error = None;
+                    state.journal_result = None;
+                    update_lang_mismatch(&mut state);
+                    persist(&mut state);
+                    false
+                }
+                ConfirmAction::Undo { op_id } => {
+                    if state.job.is_some() {
+                        false
+                    } else {
+                        let cancel = Arc::new(AtomicBool::new(false));
+                        let tx = state.tx.clone();
+                        let paths = state.paths.clone();
+                        state.job = Some(JobKind::Undo);
+                        state.cancel = Some(Arc::clone(&cancel));
+                        state.journal_result = None;
+                        state.progress_done = 0;
+                        state.progress_total = 0;
+                        state.progress_current = None;
+                        std::thread::spawn(move || {
+                            let mut progress = |event: ExecProgress| {
+                                let _ = tx.send(WorkerEvent::Progress(event));
+                            };
+                            let result = undo_operation(&op_id, &paths, &cancel, &mut progress);
+                            let _ = tx.send(WorkerEvent::UndoDone(result));
+                        });
+                        true
+                    }
+                }
+            }
+        };
+        sync_settings_text(app, &self.state.borrow());
+        self.refresh(app);
+        if spawned {
+            self.start_timer(app);
+        }
+    }
+
+    fn confirm_dismiss(&self, app: &AppWindow) {
+        {
+            let mut state = self.state.borrow_mut();
+            state.confirm = None;
+        }
+        app.set_confirm_visible(false);
+        self.refresh(app);
+    }
+
     fn start_timer(&self, app: &AppWindow) {
         let state = Rc::clone(&self.state);
         let weak: Weak<AppWindow> = app.as_weak();
@@ -491,7 +1192,12 @@ impl Controller {
                     if !events.is_empty() {
                         apply_events(&mut st, events);
                     }
-                    st.job.is_none()
+                    if let Some(since) = st.settings_dirty_since {
+                        if st.job.is_none() && since.elapsed() >= SETTINGS_SAVE_DELAY {
+                            flush_settings_save(&mut st);
+                        }
+                    }
+                    st.job.is_none() && st.settings_dirty_since.is_none()
                 };
                 if let Some(app) = weak.upgrade() {
                     refresh_all(&app, &state.borrow());
@@ -503,10 +1209,309 @@ impl Controller {
     }
 }
 
-fn persist(state: &mut AppState) {
-    if let Err(err) = save_config(&state.paths.config_file(), &state.config) {
-        state.result = Some((format_error(state.language, &err), 3));
+fn persist(state: &mut AppState) -> bool {
+    match save_config(&state.paths.config_file(), &state.config) {
+        Ok(()) => {
+            state.saved_config = state.config.clone();
+            state.settings_save_error = None;
+            true
+        }
+        Err(err) => {
+            let text = format_error(state.language, &err);
+            state.settings_save_error = Some(text.clone());
+            state.result = Some((text, 3));
+            false
+        }
     }
+}
+
+/// Keeps the debounced-save flags in sync with the difference between the
+/// in-memory config and the last successfully saved config.
+fn sync_settings_dirty(state: &mut AppState) {
+    let was_dirty = state.settings_dirty || state.settings_dirty_since.is_some();
+    let dirty = state.config != state.saved_config;
+    state.settings_dirty = dirty;
+    if dirty {
+        if state.settings_dirty_since.is_none() {
+            state.settings_dirty_since = Some(Instant::now());
+        }
+        state.settings_saved_note = false;
+        state.settings_save_error = None;
+    } else {
+        state.settings_dirty_since = None;
+        if was_dirty {
+            state.settings_saved_note = true;
+        }
+    }
+}
+
+fn flush_settings_save(state: &mut AppState) {
+    if state.settings_dirty || state.settings_dirty_since.is_some() {
+        state.settings_dirty = false;
+        state.settings_dirty_since = None;
+        let ok = persist(state);
+        state.settings_saved_note = ok;
+    }
+}
+
+fn apply_glob_edit(state: &mut AppState, include: bool, text: &str) {
+    if state.settings_general {
+        return;
+    }
+    let Some(path) = state.selected.clone() else {
+        return;
+    };
+    let s = Strings::load(state.language);
+    match parse_globs(text) {
+        Ok(globs) => {
+            if include {
+                state.settings_errors.include = None;
+            } else {
+                state.settings_errors.exclude = None;
+            }
+            let changed = {
+                let settings = state.config.ensure_folder(&path);
+                let target = if include {
+                    &mut settings.include_globs
+                } else {
+                    &mut settings.exclude_globs
+                };
+                if *target != globs {
+                    *target = globs;
+                    true
+                } else {
+                    false
+                }
+            };
+            if changed {
+                sync_settings_dirty(state);
+                invalidate_plan(state, "sort_settings_changed");
+            }
+        }
+        Err(()) => {
+            let saved = state
+                .saved_config
+                .folder(&path)
+                .map(|settings| {
+                    if include {
+                        settings.include_globs.clone()
+                    } else {
+                        settings.exclude_globs.clone()
+                    }
+                })
+                .unwrap_or_default();
+            if let Some(settings) = state.config.folder_mut(&path) {
+                if include {
+                    settings.include_globs = saved;
+                } else {
+                    settings.exclude_globs = saved;
+                }
+            }
+            sync_settings_dirty(state);
+            let message = s.text("settings_globs_error");
+            if include {
+                state.settings_errors.include = Some(message);
+            } else {
+                state.settings_errors.exclude = Some(message);
+            }
+        }
+    }
+}
+
+fn apply_number_edit(state: &mut AppState, size: bool, text: &str) {
+    if state.settings_general {
+        return;
+    }
+    let Some(path) = state.selected.clone() else {
+        return;
+    };
+    let s = Strings::load(state.language);
+    if size {
+        match parse_number(text, 1, 512) {
+            Some(value) => {
+                state.settings_errors.max_size = None;
+                let changed = {
+                    let settings = state.config.ensure_folder(&path);
+                    if settings.search.max_file_size_mb != value {
+                        settings.search.max_file_size_mb = value;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if changed {
+                    sync_settings_dirty(state);
+                }
+            }
+            None => {
+                let saved = state
+                    .saved_config
+                    .folder(&path)
+                    .map(|settings| settings.search.max_file_size_mb)
+                    .unwrap_or(20);
+                if let Some(settings) = state.config.folder_mut(&path) {
+                    settings.search.max_file_size_mb = saved;
+                }
+                sync_settings_dirty(state);
+                state.settings_errors.max_size = Some(s.text("settings_max_size_error"));
+            }
+        }
+    } else {
+        match parse_number(text, 16, 4096) {
+            Some(value) => {
+                state.settings_errors.max_text = None;
+                let changed = {
+                    let settings = state.config.ensure_folder(&path);
+                    if settings.search.max_text_kb != value {
+                        settings.search.max_text_kb = value;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if changed {
+                    sync_settings_dirty(state);
+                }
+            }
+            None => {
+                let saved = state
+                    .saved_config
+                    .folder(&path)
+                    .map(|settings| settings.search.max_text_kb)
+                    .unwrap_or(256);
+                if let Some(settings) = state.config.folder_mut(&path) {
+                    settings.search.max_text_kb = saved;
+                }
+                sync_settings_dirty(state);
+                state.settings_errors.max_text = Some(s.text("settings_max_text_error"));
+            }
+        }
+    }
+}
+
+fn invalidate_plan(state: &mut AppState, message_key: &str) {
+    if state.plan.is_some() {
+        state.plan = None;
+        let s = Strings::load(state.language);
+        state.result = Some((s.text(message_key), 2));
+        state.progress_done = 0;
+        state.progress_total = 0;
+        state.progress_current = None;
+    }
+}
+
+fn update_lang_mismatch(state: &mut AppState) {
+    let mismatch = match &state.selected {
+        Some(path) if path.is_dir() => {
+            let language = state
+                .config
+                .folder(path)
+                .map(|settings| settings.folder_language)
+                .unwrap_or_default();
+            folder_has_other_language_folders(path, language)
+        }
+        _ => false,
+    };
+    state.lang_mismatch = mismatch;
+}
+
+fn sync_settings_text(app: &AppWindow, state: &AppState) {
+    if let Some(path) = &state.selected {
+        let settings = state
+            .config
+            .folder(path)
+            .cloned()
+            .unwrap_or_else(|| FolderSettings::new(path));
+        app.set_settings_include_text(SharedString::from(format_globs(&settings.include_globs)));
+        app.set_settings_exclude_text(SharedString::from(format_globs(&settings.exclude_globs)));
+        app.set_settings_max_size_text(SharedString::from(
+            settings.search.max_file_size_mb.to_string(),
+        ));
+        app.set_settings_max_text_text(SharedString::from(settings.search.max_text_kb.to_string()));
+    } else {
+        app.set_settings_include_text(SharedString::default());
+        app.set_settings_exclude_text(SharedString::default());
+        app.set_settings_max_size_text(SharedString::default());
+        app.set_settings_max_text_text(SharedString::default());
+    }
+}
+
+fn show_confirm(app: &AppWindow, title: &str, message: &str, ok_label: &str, cancel_label: &str) {
+    app.set_confirm_title(SharedString::from(title));
+    app.set_confirm_message(SharedString::from(message));
+    app.set_confirm_ok_label(SharedString::from(ok_label));
+    app.set_confirm_cancel_label(SharedString::from(cancel_label));
+    app.set_confirm_visible(true);
+}
+
+fn simple_key(path: &Path) -> String {
+    let text = path.to_string_lossy().replace('\\', "/");
+    if cfg!(windows) {
+        text.to_lowercase()
+    } else {
+        text
+    }
+}
+
+fn journal_filter_paths(operations: &[OperationRecord]) -> Vec<Option<PathBuf>> {
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for op in operations {
+        let key = simple_key(&op.parent);
+        if !paths.iter().any(|path| simple_key(path) == key) {
+            paths.push(op.parent.clone());
+        }
+    }
+    paths.sort_by_key(|path| path.to_string_lossy().to_lowercase());
+    let mut result = vec![None];
+    result.extend(paths.into_iter().map(Some));
+    result
+}
+
+fn filtered_journal_ops(state: &AppState) -> Vec<&OperationRecord> {
+    state
+        .operations
+        .iter()
+        .filter(|op| match &state.journal_filter_key {
+            None => true,
+            Some(key) => &simple_key(&op.parent) == key,
+        })
+        .collect()
+}
+
+fn normalize_journal_selection(state: &mut AppState) {
+    let ids: Vec<String> = filtered_journal_ops(state)
+        .iter()
+        .map(|op| op.id.clone())
+        .collect();
+    let keep = state
+        .journal_selected_id
+        .as_ref()
+        .is_some_and(|selected| ids.iter().any(|id| id == selected));
+    if !keep {
+        state.journal_selected_id = ids.first().cloned();
+    }
+}
+
+fn reload_journal(state: &mut AppState) {
+    match state.journal.list_operations() {
+        Ok(ops) => {
+            state.operations = ops;
+            state.journal_error = None;
+        }
+        Err(err) => {
+            state.journal_error = Some(format_error(state.language, &err));
+        }
+    }
+    if let Some(key) = state.journal_filter_key.clone() {
+        if !state
+            .operations
+            .iter()
+            .any(|op| simple_key(&op.parent) == key)
+        {
+            state.journal_filter_key = None;
+        }
+    }
+    normalize_journal_selection(state);
 }
 
 fn saved_folders(config: &AppConfig) -> Vec<PathBuf> {
@@ -533,6 +1538,29 @@ fn policy_index(policy: ConflictPolicy) -> i32 {
         ConflictPolicy::Rename => 1,
         ConflictPolicy::Skip => 2,
         ConflictPolicy::Overwrite => 3,
+    }
+}
+
+fn date_index(source: DateSource) -> i32 {
+    match source {
+        DateSource::Modified => 0,
+        DateSource::Created => 1,
+        DateSource::Accessed => 2,
+        DateSource::Exif => 3,
+    }
+}
+
+fn folder_language_from_index(index: i32) -> FolderLanguage {
+    match index {
+        1 => FolderLanguage::En,
+        _ => FolderLanguage::Ru,
+    }
+}
+
+fn folder_lang_index(language: FolderLanguage) -> i32 {
+    match language {
+        FolderLanguage::Ru => 0,
+        FolderLanguage::En => 1,
     }
 }
 
@@ -570,6 +1598,9 @@ fn apply_events(state: &mut AppState, events: Vec<WorkerEvent>) {
                 state.progress_total = 0;
                 state.progress_current = None;
                 state.result = Some(format_operation_result(state.language, &operation));
+                reload_journal(state);
+                state.journal_selected_id = Some(operation.id.clone());
+                normalize_journal_selection(state);
             }
             WorkerEvent::ExecuteDone(Err(err)) => {
                 state.job = None;
@@ -578,6 +1609,26 @@ fn apply_events(state: &mut AppState, events: Vec<WorkerEvent>) {
                 state.progress_total = 0;
                 state.progress_current = None;
                 state.result = Some((format_error(state.language, &err), 3));
+            }
+            WorkerEvent::UndoDone(Ok(operation)) => {
+                state.job = None;
+                state.cancel = None;
+                state.progress_done = 0;
+                state.progress_total = 0;
+                state.progress_current = None;
+                state.journal_result = Some(format_undo_result(state.language, &operation));
+                reload_journal(state);
+                state.journal_selected_id = Some(operation.id.clone());
+                normalize_journal_selection(state);
+            }
+            WorkerEvent::UndoDone(Err(err)) => {
+                state.job = None;
+                state.cancel = None;
+                state.progress_done = 0;
+                state.progress_total = 0;
+                state.progress_current = None;
+                state.journal_result = Some((format_error(state.language, &err), 3));
+                reload_journal(state);
             }
         }
     }
@@ -774,6 +1825,51 @@ fn build_plan_view(plan: &SortPlan, language: Language, s: &Strings) -> PlanView
     }
 }
 
+fn build_journal_item_rows(op: &OperationRecord, s: &Strings) -> (Vec<JournalItemRow>, usize) {
+    let mut rows = Vec::new();
+    let mut total = 0usize;
+    for item in &op.items {
+        total += 1 + item.attachments.len();
+        if rows.len() < MAX_JOURNAL_ROWS {
+            let (status, tone) = item_status(s, op.kind, item.state);
+            let reason = item
+                .error
+                .as_deref()
+                .map(|code| reason_label(s, code))
+                .unwrap_or_default();
+            rows.push(JournalItemRow {
+                source: SharedString::from(relative_path(&op.parent, &item.source)),
+                target: SharedString::from(relative_path(&op.parent, &item.target)),
+                status: SharedString::from(status),
+                reason: SharedString::from(reason),
+                tone,
+            });
+        }
+        for attachment in &item.attachments {
+            if rows.len() >= MAX_JOURNAL_ROWS {
+                continue;
+            }
+            let (status, tone) = item_status(s, op.kind, attachment.state);
+            let reason = attachment
+                .error
+                .as_deref()
+                .map(|code| reason_label(s, code))
+                .unwrap_or_default();
+            rows.push(JournalItemRow {
+                source: SharedString::from(format!(
+                    "↳ {}",
+                    relative_path(&op.parent, &attachment.source)
+                )),
+                target: SharedString::from(relative_path(&op.parent, &attachment.target)),
+                status: SharedString::from(status),
+                reason: SharedString::from(reason),
+                tone,
+            });
+        }
+    }
+    (rows, total)
+}
+
 fn refresh_all(app: &AppWindow, state: &AppState) {
     let s = Strings::load(state.language);
     let folders = saved_folders(&state.config);
@@ -924,6 +2020,8 @@ fn refresh_all(app: &AppWindow, state: &AppState) {
             )
         } else if state.job == Some(JobKind::Analyze) {
             s.text("sort_analyzing")
+        } else if state.job == Some(JobKind::Undo) {
+            s.text("undo_running")
         } else {
             s.text("sort_executing")
         }
@@ -939,4 +2037,199 @@ fn refresh_all(app: &AppWindow, state: &AppState) {
         app.set_result_text(SharedString::default());
         app.set_result_kind(0);
     }
+
+    // ----- Settings tab -------------------------------------------------
+    app.set_settings_folder_count(folders.len() as i32);
+    app.set_settings_folder_index(selected_index as i32);
+    app.set_settings_general(state.settings_general);
+    let settings_has_folder = !state.settings_general && state.selected.is_some();
+    app.set_settings_has_folder(settings_has_folder);
+    if let Some(path) = state.selected.as_ref().filter(|_| settings_has_folder) {
+        let settings = state
+            .config
+            .folder(path)
+            .cloned()
+            .unwrap_or_else(|| FolderSettings::new(path));
+        app.set_settings_path_text(SharedString::from(path.to_string_lossy().into_owned()));
+        let exists = path.is_dir();
+        let allow_pf = settings.allow_program_files;
+        let pf_overridable =
+            matches!(state.guard.check(path, false), Err(block) if block.overridable);
+        app.set_settings_pf_overridable(pf_overridable);
+        app.set_settings_allow_pf(allow_pf);
+        app.set_settings_missing(!exists);
+        let (guard_text, guard_kind) = if !exists && state.guard.check(path, allow_pf).is_ok() {
+            (s.text("sort_status_missing"), 2)
+        } else {
+            match state.guard.check(path, allow_pf) {
+                Ok(()) => (s.text("settings_guard_allowed"), 1),
+                Err(block) if block.overridable && !allow_pf => (
+                    format!(
+                        "{}{}",
+                        s.get("settings_guard_blocked"),
+                        block_reason_label(&s, block.reason())
+                    ),
+                    2,
+                ),
+                Err(block) => (
+                    format!(
+                        "{}{}",
+                        s.get("settings_guard_blocked"),
+                        block_reason_label(&s, block.reason())
+                    ),
+                    3,
+                ),
+            }
+        };
+        app.set_settings_guard_text(SharedString::from(guard_text));
+        app.set_settings_guard_kind(guard_kind);
+        app.set_settings_date_index(date_index(settings.date_source));
+        app.set_settings_move_subfolders(settings.move_subfolders);
+        app.set_settings_index_content(settings.search.index_content);
+        app.set_settings_folder_lang_index(folder_lang_index(settings.folder_language));
+        app.set_settings_lang_mismatch(state.lang_mismatch);
+        app.set_settings_include_error(SharedString::from(
+            state.settings_errors.include.clone().unwrap_or_default(),
+        ));
+        app.set_settings_exclude_error(SharedString::from(
+            state.settings_errors.exclude.clone().unwrap_or_default(),
+        ));
+        app.set_settings_max_size_error(SharedString::from(
+            state.settings_errors.max_size.clone().unwrap_or_default(),
+        ));
+        app.set_settings_max_text_error(SharedString::from(
+            state.settings_errors.max_text.clone().unwrap_or_default(),
+        ));
+        let (status_text, status_kind) = if let Some(err) = &state.settings_save_error {
+            (err.clone(), 3)
+        } else if state.settings_dirty {
+            (s.text("settings_saving"), 2)
+        } else if state.settings_saved_note {
+            (s.text("settings_saved"), 1)
+        } else {
+            (String::new(), 0)
+        };
+        app.set_settings_status_text(SharedString::from(status_text));
+        app.set_settings_status_kind(status_kind);
+    } else {
+        app.set_settings_path_text(SharedString::default());
+        app.set_settings_pf_overridable(false);
+        app.set_settings_allow_pf(false);
+        app.set_settings_missing(false);
+        app.set_settings_guard_text(SharedString::default());
+        app.set_settings_guard_kind(0);
+        app.set_settings_lang_mismatch(false);
+        app.set_settings_include_error(SharedString::default());
+        app.set_settings_exclude_error(SharedString::default());
+        app.set_settings_max_size_error(SharedString::default());
+        app.set_settings_max_text_error(SharedString::default());
+        app.set_settings_status_text(SharedString::default());
+        app.set_settings_status_kind(0);
+    }
+    app.set_settings_language_index(match state.language {
+        Language::Ru => 0,
+        Language::En => 1,
+    });
+    app.set_settings_data_dir_text(SharedString::from(
+        state.paths.root.to_string_lossy().into_owned(),
+    ));
+
+    // ----- Journal tab --------------------------------------------------
+    let filter_paths = journal_filter_paths(&state.operations);
+    let filter_items: Vec<SharedString> = filter_paths
+        .iter()
+        .enumerate()
+        .map(|(idx, path)| {
+            if idx == 0 {
+                SharedString::from(s.get("journal_all_folders"))
+            } else {
+                SharedString::from(
+                    path.as_ref()
+                        .map(|path| path.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                )
+            }
+        })
+        .collect();
+    let filter_index = match &state.journal_filter_key {
+        None => 0usize,
+        Some(key) => filter_paths
+            .iter()
+            .position(|path| path.as_ref().is_some_and(|path| simple_key(path) == *key))
+            .unwrap_or(0),
+    };
+    let filter_text = filter_items.get(filter_index).cloned().unwrap_or_default();
+    app.set_journal_filter_items(ModelRc::new(VecModel::from(filter_items)));
+    app.set_journal_filter_index(filter_index as i32);
+    app.set_journal_filter_text(filter_text);
+
+    let filtered = filtered_journal_ops(state);
+    let journal_rows: Vec<JournalRow> = filtered
+        .iter()
+        .map(|op| JournalRow {
+            when: SharedString::from(format_timestamp(&op.started_at, state.language)),
+            folder: SharedString::from(op.parent.to_string_lossy().into_owned()),
+            status: SharedString::from(operation_title(&s, op)),
+            counts: SharedString::from(operation_counts_text(&s, op)),
+            tone: operation_tone(op),
+        })
+        .collect();
+    app.set_journal_rows(ModelRc::new(VecModel::from(journal_rows)));
+    let selected_pos = state
+        .journal_selected_id
+        .as_ref()
+        .and_then(|selected| filtered.iter().position(|op| &op.id == selected));
+    app.set_journal_selected_index(selected_pos.map(|pos| pos as i32).unwrap_or(-1));
+    if let Some(op) = selected_pos.and_then(|pos| filtered.get(pos).copied()) {
+        app.set_journal_has_detail(true);
+        app.set_journal_detail_title(SharedString::from(format_timestamp(
+            &op.started_at,
+            state.language,
+        )));
+        app.set_journal_detail_folder(SharedString::from(s.format(
+            "journal_folder_line",
+            &[("path", &op.parent.to_string_lossy())],
+        )));
+        app.set_journal_detail_status(SharedString::from(operation_title(&s, op)));
+        app.set_journal_detail_tone(operation_tone(op));
+        app.set_journal_detail_counts(SharedString::from(operation_counts_text(&s, op)));
+        let block = undo_block_reason(op);
+        app.set_journal_can_undo(block.is_none());
+        app.set_journal_undo_note(SharedString::from(
+            block
+                .map(|reason| undo_block_label(&s, reason))
+                .unwrap_or_default(),
+        ));
+        let (item_rows, total_items) = build_journal_item_rows(op, &s);
+        let shown_items = item_rows.len();
+        app.set_journal_item_rows(ModelRc::new(VecModel::from(item_rows)));
+        app.set_journal_items_note(SharedString::from(if shown_items < total_items {
+            format!("{}: {} / {}", s.get("sort_shown"), shown_items, total_items)
+        } else {
+            String::new()
+        }));
+    } else {
+        app.set_journal_has_detail(false);
+        app.set_journal_detail_title(SharedString::default());
+        app.set_journal_detail_folder(SharedString::default());
+        app.set_journal_detail_status(SharedString::default());
+        app.set_journal_detail_tone(0);
+        app.set_journal_detail_counts(SharedString::default());
+        app.set_journal_can_undo(false);
+        app.set_journal_undo_note(SharedString::default());
+        app.set_journal_item_rows(ModelRc::new(VecModel::from(Vec::<JournalItemRow>::new())));
+        app.set_journal_items_note(SharedString::default());
+    }
+    let journal_result = state
+        .journal_result
+        .clone()
+        .or_else(|| state.journal_error.clone().map(|err| (err, 3)));
+    if let Some((text, kind)) = journal_result {
+        app.set_journal_result_text(SharedString::from(text));
+        app.set_journal_result_kind(kind);
+    } else {
+        app.set_journal_result_text(SharedString::default());
+        app.set_journal_result_kind(0);
+    }
+    app.set_journal_undo_busy(state.job == Some(JobKind::Undo) && busy);
 }

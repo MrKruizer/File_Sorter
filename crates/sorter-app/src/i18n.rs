@@ -151,6 +151,80 @@ pub fn apply_language(app: &AppWindow, language: Language) {
     app.set_t_sort_overwrite(s.get("sort_overwrite").into());
     app.set_t_sort_apply_all(s.get("sort_apply_all").into());
     app.set_policy_items(ModelRc::new(VecModel::from(policy_labels(language))));
+
+    // Settings tab (static labels).
+    app.set_t_settings_folders_title(s.get("settings_folders_title").into());
+    app.set_t_settings_general(s.get("settings_general").into());
+    app.set_t_settings_no_folders(s.get("settings_no_folders").into());
+    app.set_t_settings_select_folder(s.get("settings_select_folder").into());
+    app.set_t_settings_path(s.get("settings_path").into());
+    app.set_t_settings_guard_allowed(s.get("settings_guard_allowed").into());
+    app.set_t_settings_guard_blocked(s.get("settings_guard_blocked").into());
+    app.set_t_settings_date(s.get("settings_date").into());
+    app.set_t_settings_date_hint(s.get("settings_date_hint").into());
+    app.set_date_source_items(model(
+        &s,
+        &[
+            "settings_date_modified",
+            "settings_date_created",
+            "settings_date_accessed",
+            "settings_date_exif",
+        ],
+    ));
+    app.set_t_settings_conflicts(s.get("settings_conflicts").into());
+    app.set_t_settings_move_subfolders(s.get("settings_move_subfolders").into());
+    app.set_t_settings_move_subfolders_hint(s.get("settings_move_subfolders_hint").into());
+    app.set_t_settings_filters(s.get("settings_filters").into());
+    app.set_t_settings_include_globs(s.get("settings_include_globs").into());
+    app.set_t_settings_exclude_globs(s.get("settings_exclude_globs").into());
+    app.set_t_settings_globs_placeholder(s.get("settings_globs_placeholder").into());
+    app.set_t_settings_filters_hint(s.get("settings_filters_hint").into());
+    app.set_t_settings_search(s.get("settings_search").into());
+    app.set_t_settings_index_content(s.get("settings_index_content").into());
+    app.set_t_settings_index_hint(s.get("settings_index_hint").into());
+    app.set_t_settings_max_size(s.get("settings_max_size").into());
+    app.set_t_settings_max_text(s.get("settings_max_text").into());
+    app.set_t_settings_ocr(s.get("settings_ocr").into());
+    app.set_t_settings_ocr_soon(s.get("settings_ocr_soon").into());
+    app.set_t_settings_folder_lang(s.get("settings_folder_lang").into());
+    app.set_folder_lang_items(model(
+        &s,
+        &["settings_folder_lang_ru", "settings_folder_lang_en"],
+    ));
+    app.set_t_settings_lang_mismatch(s.get("settings_lang_mismatch").into());
+    app.set_t_settings_reset(s.get("settings_reset").into());
+    app.set_t_settings_remove_folder(s.get("settings_remove_folder").into());
+    app.set_t_settings_saving(s.get("settings_saving").into());
+    app.set_t_settings_saved(s.get("settings_saved").into());
+    app.set_t_settings_pf_allow(s.get("settings_pf_allow").into());
+    app.set_t_settings_pf_warning(s.get("settings_pf_warning").into());
+    app.set_t_settings_folder_missing(s.get("settings_folder_missing").into());
+    app.set_t_settings_interface(s.get("settings_interface").into());
+    app.set_t_settings_language(s.get("settings_language").into());
+    app.set_ui_language_items(model(&s, &["settings_language_ru", "settings_language_en"]));
+    app.set_t_settings_data(s.get("settings_data").into());
+    app.set_t_settings_data_dir(s.get("settings_data_dir").into());
+    app.set_t_settings_data_hint(s.get("settings_data_hint").into());
+    app.set_t_settings_about(s.get("settings_about").into());
+    app.set_settings_about_text(
+        s.format(
+            "settings_about_text",
+            &[("version", sorter_core::CORE_VERSION)],
+        )
+        .into(),
+    );
+    app.set_confirm_cancel_label(s.get("confirm_cancel").into());
+
+    // Journal tab (static labels).
+    app.set_t_journal_folder(s.get("journal_folder").into());
+    app.set_t_journal_refresh(s.get("journal_refresh").into());
+    app.set_t_journal_empty(s.get("journal_empty").into());
+    app.set_t_journal_select(s.get("journal_select").into());
+    app.set_t_journal_col_source(s.get("journal_col_source").into());
+    app.set_t_journal_col_target(s.get("journal_col_target").into());
+    app.set_t_journal_col_status(s.get("journal_col_status").into());
+    app.set_t_journal_col_reason(s.get("journal_col_reason").into());
+    app.set_t_journal_undo(s.get("journal_undo").into());
 }
 
 #[cfg(test)]

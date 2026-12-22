@@ -90,6 +90,31 @@ fn eligible_for_undo(item: &JournalItem) -> bool {
                 .any(|attachment| attachment.state == ItemState::Moved))
 }
 
+/// Reason why an operation cannot be undone (used by the UI before offering undo).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UndoBlockReason {
+    NotSortOperation,
+    StillRunning,
+    NothingToUndo,
+}
+
+/// Returns why `op` cannot be undone, or `None` when an undo can be attempted.
+///
+/// Individual items may still be skipped during undo (modified files, occupied
+/// sources, missing backups); this only checks operation-level eligibility.
+pub fn undo_block_reason(op: &OperationRecord) -> Option<UndoBlockReason> {
+    if op.kind != OperationKind::Sort {
+        return Some(UndoBlockReason::NotSortOperation);
+    }
+    if op.status == OperationStatus::Running {
+        return Some(UndoBlockReason::StillRunning);
+    }
+    if !op.items.iter().any(eligible_for_undo) {
+        return Some(UndoBlockReason::NothingToUndo);
+    }
+    None
+}
+
 fn mark_remaining_cancelled(undo_op: &mut OperationRecord, from_idx: usize) {
     for (idx, item) in undo_op.items.iter_mut().enumerate().skip(from_idx) {
         if item.state == ItemState::Planned {
@@ -133,20 +158,13 @@ pub fn undo_operation(
 ) -> Result<OperationRecord, CoreError> {
     let journal = Journal::new(paths);
     let mut original = journal.load_operation(op_id)?;
-    if original.kind != OperationKind::Sort {
-        return Err(CoreError::InvalidInput(
-            "only sort operations can be undone".to_owned(),
-        ));
-    }
-    if original.status == OperationStatus::Running {
-        return Err(CoreError::InvalidInput(
-            "operation is still running; recover it first".to_owned(),
-        ));
-    }
-    if !original.items.iter().any(eligible_for_undo) {
-        return Err(CoreError::InvalidInput(
-            "operation has nothing to undo".to_owned(),
-        ));
+    if let Some(reason) = undo_block_reason(&original) {
+        let message = match reason {
+            UndoBlockReason::NotSortOperation => "only sort operations can be undone",
+            UndoBlockReason::StillRunning => "operation is still running; recover it first",
+            UndoBlockReason::NothingToUndo => "operation has nothing to undo",
+        };
+        return Err(CoreError::InvalidInput(message.to_owned()));
     }
 
     let undo_items: Vec<JournalItem> = original.items.iter().map(undo_template).collect();
@@ -721,6 +739,47 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn undo_block_reason_reflects_operation_state() {
+        let fx = setup();
+        let source = fx.parent.join("a.txt");
+        write_file(&source, b"x");
+        set_mtime(&source, 1_600_000_000);
+        let settings = FolderSettings::new(&fx.parent);
+        let op = run_sort(&fx, &settings);
+        assert_eq!(undo_block_reason(&op), None);
+
+        let mut running = op.clone();
+        running.status = OperationStatus::Running;
+        assert_eq!(
+            undo_block_reason(&running),
+            Some(UndoBlockReason::StillRunning)
+        );
+
+        let undo =
+            undo_operation(&op.id, &fx.paths, &AtomicBool::new(false), &mut |_| {}).expect("undo");
+        assert_eq!(
+            undo_block_reason(&undo),
+            Some(UndoBlockReason::NotSortOperation)
+        );
+        let original = Journal::new(&fx.paths)
+            .load_operation(&op.id)
+            .expect("original");
+        assert_eq!(
+            undo_block_reason(&original),
+            Some(UndoBlockReason::NothingToUndo)
+        );
+        assert!(undo_block_reason(&OperationRecord::new(
+            "x".to_owned(),
+            OperationKind::Sort,
+            None,
+            fx.parent.clone(),
+            ConflictPolicy::Ask,
+            Vec::new(),
+        ))
+        .is_some());
     }
 
     #[test]
