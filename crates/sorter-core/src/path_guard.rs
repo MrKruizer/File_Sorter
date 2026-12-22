@@ -254,51 +254,54 @@ pub fn is_program_files(path: &Path) -> bool {
     }
 }
 
-/// Missing directories in the current `PATH` located under Program Files.
+/// Missing directories in the current `PATH` (any location, not only Program Files).
 ///
-/// An old Sorter version could have moved files/folders out of Program Files;
-/// missing PATH directories are reported in the UI as a warning. The
+/// A previous Sorter version could have moved files/folders that were listed in
+/// `PATH`; missing PATH directories are reported in the UI as a warning. The
 /// environment is never modified.
-pub fn missing_program_files_path_entries() -> Vec<PathBuf> {
+pub fn missing_path_entries() -> Vec<PathBuf> {
     let Some(path_var) = std::env::var_os("PATH") else {
         return Vec::new();
     };
-    missing_program_files_entries(std::env::split_paths(&path_var))
+    missing_path_entries_from(std::env::split_paths(&path_var))
 }
 
-/// Pure helper for [`missing_program_files_path_entries`].
+/// Pure helper for [`missing_path_entries`].
 ///
 /// `entries` are raw PATH entries (possibly quoted or with surrounding spaces).
-/// Only non-existing directories under Program Files are returned; duplicates
-/// are removed case-insensitively on Windows.
-pub fn missing_program_files_entries<I>(entries: I) -> Vec<PathBuf>
+/// Non-existing directories are returned; duplicates are removed (case-insensitive
+/// on Windows).
+pub fn missing_path_entries_from<I>(entries: I) -> Vec<PathBuf>
 where
     I: IntoIterator<Item = PathBuf>,
 {
-    #[cfg(windows)]
-    {
-        let mut missing: Vec<PathBuf> = Vec::new();
-        for raw in entries {
-            let text = raw.to_string_lossy();
-            let trimmed = text.trim().trim_matches('"').trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let entry = PathBuf::from(trimmed);
-            if !is_program_files(&entry) || entry.is_dir() {
-                continue;
-            }
-            if missing.iter().any(|existing| same_path(existing, &entry)) {
-                continue;
-            }
-            missing.push(entry);
+    let mut missing: Vec<PathBuf> = Vec::new();
+    for raw in entries {
+        let text = raw.to_string_lossy();
+        let trimmed = text.trim().trim_matches('"').trim();
+        if trimmed.is_empty() {
+            continue;
         }
-        missing
+        let entry = PathBuf::from(trimmed);
+        if entry.is_dir() {
+            continue;
+        }
+        if missing
+            .iter()
+            .any(|existing| same_or_case(existing, &entry))
+        {
+            continue;
+        }
+        missing.push(entry);
     }
-    #[cfg(not(windows))]
-    {
-        let _ = entries;
-        Vec::new()
+    missing
+}
+
+fn same_or_case(a: &Path, b: &Path) -> bool {
+    if cfg!(windows) {
+        same_path(a, b)
+    } else {
+        a == b
     }
 }
 
@@ -462,25 +465,37 @@ mod tests {
         assert_eq!(block.kind, PathBlockKind::SystemName);
     }
 
-    #[cfg(windows)]
     #[test]
-    fn missing_program_files_path_entries_ignore_existing_and_outside_paths() {
+    fn missing_path_entries_find_any_missing_directory_and_ignore_existing() {
         let base = tempfile::tempdir().expect("tempdir");
-        let program_files: PathBuf = std::env::var("ProgramFiles")
-            .unwrap_or_else(|_| r"C:\Program Files".to_owned())
-            .into();
-        let missing = program_files.join("__sorter_missing_test_dir__");
+        let existing = base.path().join("existing-bin");
+        fs::create_dir_all(&existing).expect("mkdir");
+        let missing = base.path().join("missing-bin");
         let quoted = format!("\"{}\"", missing.display());
         let entries = vec![
-            base.path().to_path_buf(),
-            program_files.clone(),
+            existing.clone(),
             missing.clone(),
             PathBuf::from(quoted),
             PathBuf::from("   "),
+            missing.clone(),
         ];
-        let found = missing_program_files_entries(entries);
+        let found = missing_path_entries_from(entries);
         assert_eq!(found.len(), 1, "found: {found:?}");
         assert_eq!(found[0], missing);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn missing_path_entries_cover_program_files_and_other_locations() {
+        let base = tempfile::tempdir().expect("tempdir");
+        let program_files_missing = PathBuf::from(
+            std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".to_owned()),
+        )
+        .join("__sorter_missing_test_dir__");
+        let other_missing = base.path().join("gone-bin");
+        let found =
+            missing_path_entries_from(vec![program_files_missing.clone(), other_missing.clone()]);
+        assert_eq!(found, vec![program_files_missing, other_missing]);
     }
 
     #[cfg(unix)]
@@ -505,6 +520,6 @@ mod tests {
         assert!(guard.check(Path::new("/home/someone/Downloads")).is_ok());
         assert!(guard.check(Path::new("/tmp/sorter-test")).is_ok());
         assert!(!is_program_files(Path::new("/usr/bin")));
-        assert!(missing_program_files_entries([PathBuf::from("/usr/bin")]).is_empty());
+        assert!(missing_path_entries_from([PathBuf::from("/usr/bin")]).is_empty());
     }
 }

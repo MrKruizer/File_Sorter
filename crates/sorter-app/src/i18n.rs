@@ -179,6 +179,8 @@ pub fn apply_language(app: &AppWindow, language: Language) {
     app.set_t_settings_exclude_globs(s.get("settings_exclude_globs").into());
     app.set_t_settings_globs_placeholder(s.get("settings_globs_placeholder").into());
     app.set_t_settings_filters_hint(s.get("settings_filters_hint").into());
+    app.set_t_settings_groups_all(s.get("settings_groups_all").into());
+    app.set_t_settings_groups_none(s.get("settings_groups_none").into());
     app.set_t_settings_search(s.get("settings_search").into());
     app.set_t_settings_index_content(s.get("settings_index_content").into());
     app.set_t_settings_index_hint(s.get("settings_index_hint").into());

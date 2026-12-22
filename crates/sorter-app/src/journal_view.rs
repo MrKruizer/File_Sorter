@@ -206,13 +206,13 @@ pub fn undo_block_label(s: &Strings, reason: UndoBlockReason) -> String {
     })
 }
 
-/// Warning about files that may have been moved out of Program Files.
+/// Warning about files that may have been moved out of folders listed in `PATH`.
 ///
 /// Combines two signals: restorable legacy sort operations inside Program Files
-/// (from older Sorter versions) and missing Program Files directories that are
-/// still referenced by `PATH`. Returns `(text, banner_kind)`: kind 3 when there
-/// are legacy operations to undo, kind 2 when only PATH entries are missing.
-pub fn legacy_program_files_notice(
+/// (from older Sorter versions) and missing directories referenced by `PATH`
+/// (any location). Returns `(text, banner_kind)`: kind 3 when there are legacy
+/// operations to undo, kind 2 when only PATH entries are missing.
+pub fn legacy_and_path_notice(
     language: Language,
     operations: &[OperationRecord],
     missing_paths: &[PathBuf],
@@ -236,10 +236,7 @@ pub fn legacy_program_files_notice(
         if missing_paths.len() > MAX_SHOWN {
             listed.push("…".to_owned());
         }
-        parts.push(s.format(
-            "legacy_program_files_path",
-            &[("paths", &listed.join("; "))],
-        ));
+        parts.push(s.format("legacy_path_missing", &[("paths", &listed.join("; "))]));
     }
     if parts.is_empty() {
         return None;
@@ -435,17 +432,23 @@ mod tests {
     }
 
     #[test]
-    fn missing_path_notice_is_formatted_and_truncated() {
-        let paths: Vec<PathBuf> = (1..=5)
-            .map(|n| PathBuf::from(format!(r"C:\Program Files\Missing{n}")))
-            .collect();
-        let (text, kind) = legacy_program_files_notice(Language::Ru, &[], &paths).expect("notice");
+    fn missing_path_notice_covers_any_location_and_is_truncated() {
+        let paths = vec![
+            PathBuf::from(r"D:\Tools\missing-bin"),
+            PathBuf::from(r"C:\Program Files\Missing2"),
+            PathBuf::from(r"C:\Users\demo\gone"),
+            PathBuf::from(r"E:\fourth"),
+            PathBuf::from(r"E:\fifth"),
+        ];
+        let (text, kind) = legacy_and_path_notice(Language::Ru, &[], &paths).expect("notice");
         assert_eq!(kind, 2);
         assert!(text.contains("PATH"));
-        assert!(text.contains(r"C:\Program Files\Missing1"));
+        assert!(text.contains(r"D:\Tools\missing-bin"));
+        assert!(text.contains(r"C:\Program Files\Missing2"));
         assert!(text.contains('…'));
-        assert!(!text.contains("Missing4"));
-        assert!(legacy_program_files_notice(Language::En, &[], &[]).is_none());
+        assert!(!text.contains("fourth"));
+        assert!(!text.contains("Program Files: 1"));
+        assert!(legacy_and_path_notice(Language::En, &[], &[]).is_none());
     }
 
     #[cfg(windows)]
@@ -456,8 +459,8 @@ mod tests {
         moved.target = PathBuf::from(r"C:\Program Files\Vendor\2026\01\01\Programs\app.exe");
         let mut operation = op(OperationKind::Sort, OperationStatus::Completed, vec![moved]);
         operation.parent = PathBuf::from(r"C:\Program Files\Vendor");
-        let (text, kind) = legacy_program_files_notice(Language::En, &[operation.clone()], &[])
-            .expect("legacy notice");
+        let (text, kind) =
+            legacy_and_path_notice(Language::En, &[operation.clone()], &[]).expect("legacy notice");
         assert_eq!(kind, 3);
         assert!(text.contains("Found previous Sorter operations in Program Files: 1"));
         assert!(text.contains("Journal"));
@@ -466,7 +469,7 @@ mod tests {
         let mut undone = operation.clone();
         undone.status = OperationStatus::Undone;
         undone.items[0].state = ItemState::Undone;
-        assert!(legacy_program_files_notice(Language::En, &[undone], &[]).is_none());
+        assert!(legacy_and_path_notice(Language::En, &[undone], &[]).is_none());
     }
 
     #[test]

@@ -26,6 +26,12 @@ struct JournalItemRow {
     tone: int,
 }
 
+struct FilterGroupChip {
+    id: string,
+    label: string,
+    selected: bool,
+}
+
 component TabButton inherits Rectangle {
     in property <string> label;
     in property <bool> selected;
@@ -275,6 +281,8 @@ export component AppWindow inherits Window {
     in property <string> t-settings-exclude-globs;
     in property <string> t-settings-globs-placeholder;
     in property <string> t-settings-filters-hint;
+    in property <string> t-settings-groups-all;
+    in property <string> t-settings-groups-none;
     in property <string> t-settings-search;
     in property <string> t-settings-index-content;
     in property <string> t-settings-index-hint;
@@ -358,6 +366,14 @@ export component AppWindow inherits Window {
     in property <bool> settings-move-subfolders: true;
     in-out property <string> settings-include-text: "";
     in-out property <string> settings-exclude-text: "";
+    in property <[FilterGroupChip]> include-group-row0;
+    in property <[FilterGroupChip]> include-group-row1;
+    in property <[FilterGroupChip]> include-group-row2;
+    in property <[FilterGroupChip]> include-group-row3;
+    in property <[FilterGroupChip]> exclude-group-row0;
+    in property <[FilterGroupChip]> exclude-group-row1;
+    in property <[FilterGroupChip]> exclude-group-row2;
+    in property <[FilterGroupChip]> exclude-group-row3;
     in property <string> settings-include-error;
     in property <string> settings-exclude-error;
     in property <bool> settings-index-content: true;
@@ -417,6 +433,8 @@ export component AppWindow inherits Window {
     callback settings-move-subfolders-toggled();
     callback settings-include-changed(string);
     callback settings-exclude-changed(string);
+    callback settings-group-toggled(bool, string);
+    callback settings-groups-set(bool, bool);
     callback settings-index-content-toggled();
     callback settings-max-size-changed(string);
     callback settings-max-text-changed(string);
@@ -1250,33 +1268,86 @@ export component AppWindow inherits Window {
 
                                     Rectangle { height: 1px; background: #E5E7EB; }
 
-                                    // Filters
+                                    // Filters: manual patterns + predefined type groups
                                     Text { text: root.t-settings-filters; color: #1B1F27; font-size: 13px; font-weight: 600; }
+
+                                    // Include filter
                                     HorizontalLayout {
-                                        spacing: 10px;
-
-                                        VerticalLayout {
+                                        spacing: 8px;
+                                        Text {
+                                            text: root.t-settings-include-globs;
+                                            color: #5D6675;
+                                            font-size: 12px;
                                             horizontal-stretch: 1;
-                                            spacing: 3px;
-                                            Text { text: root.t-settings-include-globs; color: #5D6675; font-size: 12px; }
-                                            TextField {
-                                                placeholder: root.t-settings-globs-placeholder;
-                                                active: !root.busy;
-                                                text <=> root.settings-include-text;
-                                                edited(t) => { root.settings-include-changed(t); }
-                                            }
+                                            vertical-alignment: center;
                                         }
-
-                                        VerticalLayout {
-                                            horizontal-stretch: 1;
-                                            spacing: 3px;
-                                            Text { text: root.t-settings-exclude-globs; color: #5D6675; font-size: 12px; }
-                                            TextField {
-                                                placeholder: root.t-settings-globs-placeholder;
-                                                active: !root.busy;
-                                                text <=> root.settings-exclude-text;
-                                                edited(t) => { root.settings-exclude-changed(t); }
-                                            }
+                                        SmallButton {
+                                            label: root.t-settings-groups-all;
+                                            width: 104px;
+                                            height: 26px;
+                                            active: !root.busy;
+                                            clicked => { root.settings-groups-set(true, true); }
+                                        }
+                                        SmallButton {
+                                            label: root.t-settings-groups-none;
+                                            width: 72px;
+                                            height: 26px;
+                                            active: !root.busy;
+                                            clicked => { root.settings-groups-set(true, false); }
+                                        }
+                                    }
+                                    TextField {
+                                        placeholder: root.t-settings-globs-placeholder;
+                                        active: !root.busy;
+                                        text <=> root.settings-include-text;
+                                        edited(t) => { root.settings-include-changed(t); }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        alignment: start;
+                                        for chip[i] in root.include-group-row0 : OptionButton {
+                                            label: chip.label;
+                                            width: 195px;
+                                            height: 28px;
+                                            selected: chip.selected;
+                                            active: !root.busy;
+                                            clicked => { root.settings-group-toggled(true, chip.id); }
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        alignment: start;
+                                        for chip[i] in root.include-group-row1 : OptionButton {
+                                            label: chip.label;
+                                            width: 195px;
+                                            height: 28px;
+                                            selected: chip.selected;
+                                            active: !root.busy;
+                                            clicked => { root.settings-group-toggled(true, chip.id); }
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        alignment: start;
+                                        for chip[i] in root.include-group-row2 : OptionButton {
+                                            label: chip.label;
+                                            width: 195px;
+                                            height: 28px;
+                                            selected: chip.selected;
+                                            active: !root.busy;
+                                            clicked => { root.settings-group-toggled(true, chip.id); }
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        alignment: start;
+                                        for chip[i] in root.include-group-row3 : OptionButton {
+                                            label: chip.label;
+                                            width: 195px;
+                                            height: 28px;
+                                            selected: chip.selected;
+                                            active: !root.busy;
+                                            clicked => { root.settings-group-toggled(true, chip.id); }
                                         }
                                     }
                                     if root.settings-include-error != "" : Text {
@@ -1284,6 +1355,86 @@ export component AppWindow inherits Window {
                                         color: #B91C1C;
                                         font-size: 12px;
                                         wrap: word-wrap;
+                                    }
+
+                                    // Exclude filter
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Text {
+                                            text: root.t-settings-exclude-globs;
+                                            color: #5D6675;
+                                            font-size: 12px;
+                                            horizontal-stretch: 1;
+                                            vertical-alignment: center;
+                                        }
+                                        SmallButton {
+                                            label: root.t-settings-groups-all;
+                                            width: 104px;
+                                            height: 26px;
+                                            active: !root.busy;
+                                            clicked => { root.settings-groups-set(false, true); }
+                                        }
+                                        SmallButton {
+                                            label: root.t-settings-groups-none;
+                                            width: 72px;
+                                            height: 26px;
+                                            active: !root.busy;
+                                            clicked => { root.settings-groups-set(false, false); }
+                                        }
+                                    }
+                                    TextField {
+                                        placeholder: root.t-settings-globs-placeholder;
+                                        active: !root.busy;
+                                        text <=> root.settings-exclude-text;
+                                        edited(t) => { root.settings-exclude-changed(t); }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        alignment: start;
+                                        for chip[i] in root.exclude-group-row0 : OptionButton {
+                                            label: chip.label;
+                                            width: 195px;
+                                            height: 28px;
+                                            selected: chip.selected;
+                                            active: !root.busy;
+                                            clicked => { root.settings-group-toggled(false, chip.id); }
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        alignment: start;
+                                        for chip[i] in root.exclude-group-row1 : OptionButton {
+                                            label: chip.label;
+                                            width: 195px;
+                                            height: 28px;
+                                            selected: chip.selected;
+                                            active: !root.busy;
+                                            clicked => { root.settings-group-toggled(false, chip.id); }
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        alignment: start;
+                                        for chip[i] in root.exclude-group-row2 : OptionButton {
+                                            label: chip.label;
+                                            width: 195px;
+                                            height: 28px;
+                                            selected: chip.selected;
+                                            active: !root.busy;
+                                            clicked => { root.settings-group-toggled(false, chip.id); }
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        alignment: start;
+                                        for chip[i] in root.exclude-group-row3 : OptionButton {
+                                            label: chip.label;
+                                            width: 195px;
+                                            height: 28px;
+                                            selected: chip.selected;
+                                            active: !root.busy;
+                                            clicked => { root.settings-group-toggled(false, chip.id); }
+                                        }
                                     }
                                     if root.settings-exclude-error != "" : Text {
                                         text: root.settings-exclude-error;

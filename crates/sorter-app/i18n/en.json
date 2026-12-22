@@ -121,7 +121,9 @@
   "settings_include_globs": "Include only (others → Other)",
   "settings_exclude_globs": "Exclude",
   "settings_globs_placeholder": "e.g. *.pdf, *.docx",
-  "settings_filters_hint": "Comma-separated patterns; * and ? wildcards. Files outside Include only are moved to “Other”; Exclude leaves files in place.",
+  "settings_filters_hint": "Comma-separated patterns (e.g. *.txt or .txt); * and ? wildcards. Groups and patterns work together: files outside Include only go to “Other”, Exclude leaves files in place. Duplicates are ignored.",
+  "settings_groups_all": "All groups",
+  "settings_groups_none": "Clear",
   "settings_globs_error": "At most 100 patterns, each up to 200 characters.",
   "settings_search": "Search and index",
   "settings_index_content": "Index file contents",
@@ -218,5 +220,5 @@
   "undo_result_failed": "Undo failed: restored {restored}, failed {failed}. See the reasons below.",
   "undo_result_cancelled": "Undo cancelled: restored {restored}, failed {failed}, skipped {skipped}.",
   "legacy_program_files_ops": "Found previous Sorter operations in Program Files: {n}. Files may have been moved out of program folders, so PATH and installed apps may be broken. Open the Journal and undo these operations to restore the files.",
-  "legacy_program_files_path": "PATH points to missing Program Files directories: {paths}. If Sorter moved files from there, undo the operation to restore them and PATH will work again."
+  "legacy_path_missing": "PATH points to missing directories: {paths}. If Sorter moved files from there, undo the operation to restore them and PATH will work again."
 }

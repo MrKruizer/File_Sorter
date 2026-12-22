@@ -4,18 +4,19 @@ use std::fs;
 use std::path::Path;
 
 use sorter_core::classify::FileType;
-use sorter_core::config::FolderLanguage;
+use sorter_core::config::{normalize_glob_list, FolderLanguage};
 
-/// Parses a comma/semicolon/newline separated glob list.
+/// Parses a comma/semicolon/newline separated manual filter list.
 ///
-/// Mirrors `AppConfig::validate` limits: at most 100 patterns, each 1..=200 bytes.
+/// Leading-dot extensions (`.txt`) are canonicalized to `*.txt`; duplicates are
+/// removed by `normalize_glob_list`. Mirrors `AppConfig::validate` limits: at
+/// most 100 patterns, each 1..=200 bytes after normalization.
 pub fn parse_globs(text: &str) -> Result<Vec<String>, ()> {
-    let patterns: Vec<String> = text
+    let raw = text
         .split([',', ';', '\n'])
         .map(str::trim)
-        .filter(|pattern| !pattern.is_empty())
-        .map(str::to_owned)
-        .collect();
+        .filter(|pattern| !pattern.is_empty());
+    let patterns = normalize_glob_list(raw);
     if patterns.len() > 100 || patterns.iter().any(|pattern| pattern.len() > 200) {
         Err(())
     } else {
@@ -110,12 +111,29 @@ mod tests {
         );
         assert_eq!(parse_globs("   ").expect("empty"), Vec::<String>::new());
         assert!(parse_globs(&"a".repeat(201)).is_err());
-        let too_many = (0..101).map(|_| "*.x").collect::<Vec<_>>().join(",");
+        let too_many = (0..101)
+            .map(|index| format!("file{index}*"))
+            .collect::<Vec<_>>()
+            .join(",");
         assert!(parse_globs(&too_many).is_err());
         assert_eq!(
             format_globs(&["*.pdf".to_owned(), "*.docx".to_owned()]),
             "*.pdf, *.docx"
         );
+    }
+
+    #[test]
+    fn globs_canonicalize_extensions_and_drop_duplicates() {
+        // `.txt` == `*.txt`; repeats are removed even when the user typed both.
+        let parsed = parse_globs("*.txt, .txt, *.pdf, .pdf, *.txt").expect("valid");
+        assert_eq!(parsed, vec!["*.txt".to_owned(), "*.pdf".to_owned()]);
+        let parsed = parse_globs(".tar.gz, *.tar.gz, Makefile").expect("valid");
+        assert_eq!(parsed, vec!["*.tar.gz".to_owned(), "Makefile".to_owned()]);
+        #[cfg(windows)]
+        {
+            let parsed = parse_globs("*.TXT, .txt").expect("valid");
+            assert_eq!(parsed, vec!["*.TXT".to_owned()]);
+        }
     }
 
     #[test]

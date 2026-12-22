@@ -50,6 +50,27 @@ impl FileType {
         FileType::Folders,
     ];
 
+    /// File-type groups available in folder filters: all file types except the
+    /// service `Folders` type (folders are filtered by name globs only).
+    pub const FILTER_GROUPS: [FileType; 16] = [
+        FileType::Photo,
+        FileType::Video,
+        FileType::Audio,
+        FileType::Tables,
+        FileType::Documents,
+        FileType::Presentations,
+        FileType::Pdf,
+        FileType::Ebooks,
+        FileType::Archives,
+        FileType::Code,
+        FileType::Executables,
+        FileType::Fonts,
+        FileType::Databases,
+        FileType::Design,
+        FileType::ThreeD,
+        FileType::Other,
+    ];
+
     pub fn id(self) -> &'static str {
         match self {
             Self::Photo => "photo",

@@ -169,23 +169,76 @@ fn glob_match(pattern: &str, text: &str, case_insensitive: bool) -> bool {
     wildcard_match(&p, &t)
 }
 
+/// Matches a manual filter pattern against an entry name.
+///
+/// Plain patterns are globs (`*`, `?`). A leading-dot extension without
+/// wildcards (`.txt`, `.tar.gz`) matches files whose name ends with it, so
+/// user-typed `.txt` works like `*.txt` even without prior normalization.
+fn pattern_matches(pattern: &str, text: &str, case_insensitive: bool) -> bool {
+    let trimmed = pattern.trim();
+    if trimmed.starts_with('.') && !trimmed.contains('*') && !trimmed.contains('?') {
+        if case_insensitive {
+            text.to_lowercase().ends_with(&trimmed.to_lowercase())
+        } else {
+            text.ends_with(trimmed)
+        }
+    } else {
+        glob_match(trimmed, text, case_insensitive)
+    }
+}
+
 fn matches_any(patterns: &[String], name: &str, case_insensitive: bool) -> bool {
     patterns
         .iter()
-        .any(|pattern| glob_match(pattern, name, case_insensitive))
+        .any(|pattern| pattern_matches(pattern, name, case_insensitive))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FilterDecision {
     /// No filter affects this entry.
     Keep,
-    /// `include_globs` is set and the entry does not match it.
+    /// Include filter (groups/globs) is set and the entry does not match it.
     ToOther,
-    /// `exclude_globs` matched; the entry must stay in place.
+    /// Exclude filter (groups/globs) matched; the entry must stay in place.
     Excluded,
 }
 
+fn group_selected(groups: &[String], file_type: FileType) -> bool {
+    groups
+        .iter()
+        .any(|group| FileType::from_id(group.trim()) == Some(file_type))
+}
+
+/// Combined filter decision for a regular file.
+///
+/// Manual globs and selected type groups are OR-ed together; exclusion wins
+/// over inclusion. Both kinds are checked as booleans, so a file covered by a
+/// group and a manual pattern (e.g. "Documents" + `.txt`) is processed once.
 fn filter_decision(
+    file_type: FileType,
+    name: &str,
+    settings: &FolderSettings,
+    case_insensitive: bool,
+) -> FilterDecision {
+    if group_selected(&settings.exclude_groups, file_type)
+        || matches_any(&settings.exclude_globs, name, case_insensitive)
+    {
+        return FilterDecision::Excluded;
+    }
+    if settings.include_groups.is_empty() && settings.include_globs.is_empty() {
+        return FilterDecision::Keep;
+    }
+    if group_selected(&settings.include_groups, file_type)
+        || matches_any(&settings.include_globs, name, case_insensitive)
+    {
+        FilterDecision::Keep
+    } else {
+        FilterDecision::ToOther
+    }
+}
+
+/// Folders are structural: only manual globs apply to them, never type groups.
+fn folder_filter_decision(
     name: &str,
     settings: &FolderSettings,
     case_insensitive: bool,
@@ -212,8 +265,9 @@ fn hidden_reason(kind: HiddenKind) -> SkipReason {
 ///
 /// Files are classified and dated; direct subfolders become `Folders` entries
 /// (moved as a whole). Hidden/system files and symlinks are reported in
-/// `skipped`. Files matching `exclude_globs` stay in place (`ExcludedByFilter`);
-/// files outside a non-empty `include_globs` are classified as `Other`
+/// `skipped`. Exclude filters (`exclude_groups` / `exclude_globs`) leave files
+/// in place (`ExcludedByFilter`); files not matched by an active include filter
+/// (`include_groups` / `include_globs`) are classified as `Other`
 /// (`Прочее`/`Other`) and moved normally. Temporary files are attached to their
 /// permanent file or skipped when no permanent file exists.
 pub fn scan_parent(
@@ -300,10 +354,11 @@ pub fn scan_parent(
         .iter()
         .filter(|entry| !entry.is_dir && !is_temp_name(&entry.name))
     {
+        let file_type = classify_name(&entry.name, &settings.type_overrides);
         let status = hidden_or_system(&entry.name, &entry.meta)
             .map(hidden_reason)
             .or_else(|| {
-                (filter_decision(&entry.name, settings, case_insensitive)
+                (filter_decision(file_type, &entry.name, settings, case_insensitive)
                     == FilterDecision::Excluded)
                     .then_some(SkipReason::ExcludedByFilter)
             });
@@ -344,7 +399,9 @@ pub fn scan_parent(
             }
             // Folders are structural: when a filter rejects a folder it stays in
             // place instead of being mixed into the "Other" file-type folder.
-            if filter_decision(&entry.name, settings, case_insensitive) != FilterDecision::Keep {
+            if folder_filter_decision(&entry.name, settings, case_insensitive)
+                != FilterDecision::Keep
+            {
                 skipped.push(SkippedEntry {
                     path: entry.path.clone(),
                     name: entry.name.clone(),
@@ -380,7 +437,8 @@ pub fn scan_parent(
             });
             continue;
         }
-        let filter = filter_decision(&entry.name, settings, case_insensitive);
+        let classified = classify_name(&entry.name, &settings.type_overrides);
+        let filter = filter_decision(classified, &entry.name, settings, case_insensitive);
         if filter == FilterDecision::Excluded {
             skipped.push(SkippedEntry {
                 path: entry.path.clone(),
@@ -395,7 +453,7 @@ pub fn scan_parent(
         let file_type = if filter == FilterDecision::ToOther {
             FileType::Other
         } else {
-            classify_name(&entry.name, &settings.type_overrides)
+            classified
         };
         entries.push(ScannedEntry {
             path: entry.path.clone(),
@@ -673,6 +731,8 @@ mod tests {
         fs::create_dir(parent.join("other")).expect("mkdir other");
 
         let mut settings = FolderSettings::new(&parent);
+        // Manual include globs restrict only when no include groups are selected.
+        settings.include_groups.clear();
         settings.include_globs = vec!["*.pdf".to_owned(), "*.txt".to_owned(), "docs".to_owned()];
         settings.exclude_globs = vec!["secret*".to_owned()];
         let result = scan_parent(&parent, &settings, &guard).expect("scan");
@@ -716,6 +776,7 @@ mod tests {
             write_file(&parent.join(name), b"x");
         }
         let mut settings = FolderSettings::new(&parent);
+        settings.include_groups.clear();
         settings.include_globs = vec!["*.pdf".to_owned()];
         settings.exclude_globs = vec!["skip*".to_owned()];
         let result = scan_parent(&parent, &settings, &guard).expect("scan");
@@ -735,6 +796,103 @@ mod tests {
         assert_eq!(
             skipped_reason(&result, "skip.pdf.part"),
             Some(SkipReason::PrimarySkipped)
+        );
+    }
+
+    #[test]
+    fn default_all_groups_keep_normal_sorting() {
+        let (_base, parent, guard) = setup();
+        for name in ["a.txt", "photo.jpg", "data.xyz"] {
+            write_file(&parent.join(name), b"x");
+        }
+        // FolderSettings::new selects all filter groups by default.
+        let settings = FolderSettings::new(&parent);
+        assert_eq!(settings.include_groups.len(), 16);
+        let result = scan_parent(&parent, &settings, &guard).expect("scan");
+        assert_eq!(
+            find(&result, "a.txt").expect("a.txt").file_type,
+            FileType::Documents
+        );
+        assert_eq!(
+            find(&result, "photo.jpg").expect("photo.jpg").file_type,
+            FileType::Photo
+        );
+        assert_eq!(
+            find(&result, "data.xyz").expect("data.xyz").file_type,
+            FileType::Other
+        );
+        assert!(result.skipped.is_empty());
+    }
+
+    #[test]
+    fn filter_groups_and_manual_patterns_work_together_without_duplicates() {
+        let (_base, parent, guard) = setup();
+        for name in ["a.txt", "photo.jpg", "data.xyz"] {
+            write_file(&parent.join(name), b"x");
+        }
+        let mut settings = FolderSettings::new(&parent);
+        settings.include_groups = vec!["photo".to_owned()];
+        // `*.txt` and `.txt` both describe the same extension: it must not
+        // produce duplicate entries or double processing.
+        settings.include_globs = vec!["*.txt".to_owned(), ".txt".to_owned()];
+        let result = scan_parent(&parent, &settings, &guard).expect("scan");
+
+        let names: Vec<&str> = result
+            .entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["a.txt", "data.xyz", "photo.jpg"]);
+        assert_eq!(
+            find(&result, "a.txt").expect("a.txt").file_type,
+            FileType::Documents,
+            "manual pattern includes a.txt"
+        );
+        assert_eq!(
+            find(&result, "photo.jpg").expect("photo.jpg").file_type,
+            FileType::Photo,
+            "selected group includes photos"
+        );
+        assert_eq!(
+            find(&result, "data.xyz").expect("data.xyz").file_type,
+            FileType::Other,
+            "not included -> Other"
+        );
+    }
+
+    #[test]
+    fn extension_shorthand_without_normalization_matches_and_exclude_groups_win() {
+        let (_base, parent, guard) = setup();
+        for name in ["a.txt", "photo.jpg", "video.mp4"] {
+            write_file(&parent.join(name), b"x");
+        }
+        let mut settings = FolderSettings::new(&parent);
+        settings.include_groups.clear();
+        settings.include_globs = vec![".txt".to_owned()];
+        settings.exclude_groups = vec!["documents".to_owned()];
+        let result = scan_parent(&parent, &settings, &guard).expect("scan");
+
+        // a.txt matches the manual include filter but is excluded by group.
+        assert_eq!(
+            skipped_reason(&result, "a.txt"),
+            Some(SkipReason::ExcludedByFilter)
+        );
+        // Not included by include filter -> Other.
+        assert_eq!(
+            find(&result, "photo.jpg").expect("photo.jpg").file_type,
+            FileType::Other
+        );
+        assert_eq!(
+            find(&result, "video.mp4").expect("video.mp4").file_type,
+            FileType::Other
+        );
+
+        // Without the excluding group, `.txt` includes the file by extension.
+        settings.exclude_groups.clear();
+        let result = scan_parent(&parent, &settings, &guard).expect("scan");
+        assert_eq!(
+            find(&result, "a.txt").expect("a.txt").file_type,
+            FileType::Documents
         );
     }
 

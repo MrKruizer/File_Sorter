@@ -6,11 +6,85 @@ use chrono::Local;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::classify::FileType;
 use crate::error::CoreError;
 use crate::fsutil::{atomic_write, backup_path};
-use crate::paths::{normalize_path, path_key};
+use crate::paths::{is_case_insensitive_fs, normalize_path, path_key};
 
-pub const CURRENT_CONFIG_VERSION: u32 = 1;
+/// Version 2 added `include_groups` / `exclude_groups` filters.
+pub const CURRENT_CONFIG_VERSION: u32 = 2;
+
+/// IDs of all file-type filter groups in canonical order.
+pub fn all_filter_group_ids() -> Vec<String> {
+    FileType::FILTER_GROUPS
+        .iter()
+        .map(|ty| ty.id().to_owned())
+        .collect()
+}
+
+/// Canonicalizes one manual filter pattern: `.txt` (leading-dot extension
+/// without wildcards) becomes `*.txt`.
+pub fn normalize_glob_pattern(pattern: &str) -> String {
+    let trimmed = pattern.trim();
+    if trimmed.starts_with('.') && !trimmed.contains('*') && !trimmed.contains('?') {
+        format!("*{trimmed}")
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Trims, canonicalizes and deduplicates manual filter patterns.
+///
+/// Deduplication follows the file system case sensitivity (case-insensitive on
+/// Windows), so `*.txt` and `.TXT` are stored once.
+pub fn normalize_glob_list<I, S>(patterns: I) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let case_insensitive = is_case_insensitive_fs();
+    let mut result: Vec<String> = Vec::new();
+    for pattern in patterns {
+        let canonical = normalize_glob_pattern(pattern.as_ref());
+        if canonical.is_empty() {
+            continue;
+        }
+        let duplicate = result.iter().any(|existing| {
+            if case_insensitive {
+                existing.to_lowercase() == canonical.to_lowercase()
+            } else {
+                existing == &canonical
+            }
+        });
+        if !duplicate {
+            result.push(canonical);
+        }
+    }
+    result
+}
+
+fn canonical_group_id(group: &str) -> Option<&'static str> {
+    let trimmed = group.trim();
+    FileType::FILTER_GROUPS
+        .iter()
+        .find(|ty| ty.id().eq_ignore_ascii_case(trimmed))
+        .map(|ty| ty.id())
+}
+
+/// Keeps only known file-type filter groups, removes duplicates and orders
+/// them canonically (`FileType::FILTER_GROUPS`).
+pub fn normalize_group_list(groups: &[String]) -> Vec<String> {
+    let selected: Vec<&'static str> = groups
+        .iter()
+        .filter_map(|group| canonical_group_id(group))
+        .collect();
+    FileType::FILTER_GROUPS
+        .iter()
+        .map(|ty| ty.id())
+        .filter(|id| selected.contains(id))
+        .map(str::to_owned)
+        .collect()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -161,6 +235,10 @@ pub struct FolderSettings {
     pub include_system: bool,
     pub include_globs: Vec<String>,
     pub exclude_globs: Vec<String>,
+    /// Selected file-type groups for the include filter (`FileType::FILTER_GROUPS` ids).
+    pub include_groups: Vec<String>,
+    /// Selected file-type groups for the exclude filter (`FileType::FILTER_GROUPS` ids).
+    pub exclude_groups: Vec<String>,
     pub move_subfolders: bool,
     pub type_overrides: BTreeMap<String, String>,
     pub search: SearchSettings,
@@ -178,6 +256,8 @@ impl Default for FolderSettings {
             include_system: false,
             include_globs: Vec::new(),
             exclude_globs: Vec::new(),
+            include_groups: all_filter_group_ids(),
+            exclude_groups: Vec::new(),
             move_subfolders: true,
             type_overrides: BTreeMap::new(),
             search: SearchSettings::default(),
@@ -276,15 +356,33 @@ impl AppConfig {
         self.folders.remove(&Self::folder_key(path)).is_some()
     }
 
-    /// Fills in derived fields after deserialization (path from key, normalized override keys).
+    /// Fills in derived fields after deserialization (path from key, normalized
+    /// override keys, filter groups/globs) and migrates older config versions.
     pub fn normalize(&mut self) {
-        if self.version == 0 {
+        if self.version < CURRENT_CONFIG_VERSION {
+            if self.version <= 1 {
+                // v1 had only manual globs. An empty include_globs meant "no
+                // include filter", which is equivalent to all groups selected;
+                // a non-empty include_globs keeps its strict manual restriction.
+                for folder in self.folders.values_mut() {
+                    folder.include_groups = if folder.include_globs.is_empty() {
+                        all_filter_group_ids()
+                    } else {
+                        Vec::new()
+                    };
+                    folder.exclude_groups = Vec::new();
+                }
+            }
             self.version = CURRENT_CONFIG_VERSION;
         }
         for (key, folder) in &mut self.folders {
             if folder.path.as_os_str().is_empty() {
                 folder.path = PathBuf::from(key);
             }
+            folder.include_globs = normalize_glob_list(&folder.include_globs);
+            folder.exclude_globs = normalize_glob_list(&folder.exclude_globs);
+            folder.include_groups = normalize_group_list(&folder.include_groups);
+            folder.exclude_groups = normalize_group_list(&folder.exclude_groups);
             let normalized: BTreeMap<String, String> = folder
                 .type_overrides
                 .iter()
@@ -359,6 +457,27 @@ impl AppConfig {
                 return Err(CoreError::Config(format!(
                     "folder {key}: too many glob patterns (max 100 each)"
                 )));
+            }
+            for groups in [&folder.include_groups, &folder.exclude_groups] {
+                if groups.len() > FileType::FILTER_GROUPS.len() {
+                    return Err(CoreError::Config(format!(
+                        "folder {key}: too many filter groups (max {})",
+                        FileType::FILTER_GROUPS.len()
+                    )));
+                }
+                let mut seen = std::collections::HashSet::new();
+                for group in groups {
+                    if !FileType::FILTER_GROUPS.iter().any(|ty| ty.id() == group) {
+                        return Err(CoreError::Config(format!(
+                            "folder {key}: unknown filter group {group:?}"
+                        )));
+                    }
+                    if !seen.insert(group.as_str()) {
+                        return Err(CoreError::Config(format!(
+                            "folder {key}: duplicate filter group {group:?}"
+                        )));
+                    }
+                }
             }
             for pattern in folder
                 .include_globs
@@ -578,6 +697,128 @@ mod tests {
             !text.contains("allow_program_files"),
             "removed override must not be written back: {text}"
         );
+    }
+
+    #[test]
+    fn new_folder_selects_all_filter_groups() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let folder = dir.path().join("Downloads");
+        let settings = FolderSettings::new(&folder);
+        assert_eq!(settings.include_groups, all_filter_group_ids());
+        assert_eq!(settings.include_groups.len(), 16);
+        assert!(settings.include_groups.contains(&"documents".to_owned()));
+        assert!(settings.include_groups.contains(&"other".to_owned()));
+        assert!(!settings.include_groups.contains(&"folders".to_owned()));
+        assert!(settings.exclude_groups.is_empty());
+        assert!(settings.include_globs.is_empty());
+    }
+
+    #[test]
+    fn version_1_config_migrates_filter_groups_preserving_meaning() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("config.json");
+        fs::write(
+            &file,
+            r#"{
+                "version": 1,
+                "folders": {
+                    "D:/Plain": {"include_globs": [], "exclude_globs": ["*.iso"]},
+                    "D:/Manual": {"include_globs": ["*.pdf"], "exclude_globs": []}
+                }
+            }"#,
+        )
+        .expect("write");
+        let loaded = load_config(&file);
+        assert!(loaded.notice.is_none());
+        assert_eq!(loaded.config.version, CURRENT_CONFIG_VERSION);
+        let plain = loaded.config.folders.get("D:/Plain").expect("plain");
+        assert_eq!(
+            plain.include_groups,
+            all_filter_group_ids(),
+            "no include filter in v1 equals all groups now"
+        );
+        assert!(plain.exclude_groups.is_empty());
+        assert_eq!(plain.exclude_globs, vec!["*.iso".to_owned()]);
+        let manual = loaded.config.folders.get("D:/Manual").expect("manual");
+        assert!(
+            manual.include_groups.is_empty(),
+            "non-empty include_globs must keep its strict manual restriction"
+        );
+        assert_eq!(manual.include_globs, vec!["*.pdf".to_owned()]);
+        assert!(manual.exclude_groups.is_empty());
+
+        // New folders added afterwards get the default all-groups preset.
+        let mut config = loaded.config;
+        let fresh = config.ensure_folder(Path::new("D:/Fresh"));
+        assert_eq!(fresh.include_groups, all_filter_group_ids());
+    }
+
+    #[test]
+    fn normalize_dedupes_groups_and_globs_and_canonicalizes_extensions() {
+        let mut config = AppConfig::default();
+        let folder = config.ensure_folder(Path::new("D:/Downloads"));
+        folder.include_globs = vec![
+            " *.txt ".to_owned(),
+            ".txt".to_owned(),
+            "*.TXT".to_owned(),
+            "".to_owned(),
+            ".tar.gz".to_owned(),
+            "*.pdf".to_owned(),
+        ];
+        folder.include_groups = vec![
+            "documents".to_owned(),
+            "unknown".to_owned(),
+            "photo".to_owned(),
+            "documents".to_owned(),
+            "folders".to_owned(),
+        ];
+        folder.exclude_groups = vec!["Other".to_owned(), "bad".to_owned()];
+        config.normalize();
+
+        let folder = config.folders.values().next().expect("folder");
+        let include = if cfg!(windows) {
+            vec![
+                "*.txt".to_owned(),
+                "*.tar.gz".to_owned(),
+                "*.pdf".to_owned(),
+            ]
+        } else {
+            // Exact-case filesystems keep `*.TXT` distinct from `*.txt`.
+            vec![
+                "*.txt".to_owned(),
+                "*.TXT".to_owned(),
+                "*.tar.gz".to_owned(),
+                "*.pdf".to_owned(),
+            ]
+        };
+        assert_eq!(folder.include_globs, include);
+        assert_eq!(
+            folder.include_groups,
+            vec!["photo".to_owned(), "documents".to_owned()]
+        );
+        assert_eq!(folder.exclude_groups, vec!["other".to_owned()]);
+    }
+
+    #[test]
+    fn validation_rejects_unknown_and_duplicate_filter_groups() {
+        let mut config = valid_config();
+        config
+            .ensure_folder(Path::new("D:/Downloads"))
+            .include_groups
+            .push("not_a_type".to_owned());
+        assert!(config.validate().is_err());
+
+        let mut config = valid_config();
+        config
+            .ensure_folder(Path::new("D:/Downloads"))
+            .include_groups = vec!["documents".to_owned(), "documents".to_owned()];
+        assert!(config.validate().is_err());
+
+        let mut config = valid_config();
+        config
+            .ensure_folder(Path::new("D:/Downloads"))
+            .include_groups = vec!["folders".to_owned()];
+        assert!(config.validate().is_err());
     }
 
     #[test]

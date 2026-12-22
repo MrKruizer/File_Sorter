@@ -18,12 +18,12 @@ crates/
       error.rs              # CoreError
       fsutil.rs             # atomic_write, SHA-256, copy/move verified
       paths.rs              # DataPaths, portable, normalize_path, path_key
-      config.rs             # AppConfig, FolderSettings, load/save/validate
+      config.rs             # AppConfig v2, FolderSettings (groups/globs, миграция v1), load/save/validate
       classify.rs           # FileType, 479 расширений, overrides
       date_source.rs        # modified/created/accessed/EXIF
-      path_guard.rs         # запрет системных путей, Program Files всегда запрещён, is_program_files, аудит PATH
+      path_guard.rs         # запрет системных путей, Program Files всегда запрещён, is_program_files, missing_path_entries (весь PATH)
       temp_pair.rs          # связывание временных файлов
-      scan.rs               # сканер прямых детей папки; фильтры: include-промах → Other, exclude → пропуск
+      scan.rs               # сканер: фильтры группы+шаблоны (OR, exclude приоритетнее), include-промах → Other
       plan.rs               # SortPlan, конфликты, ask-resolve
       journal.rs            # OperationRecord, recovery
       execute.rs            # выполнение плана, backup, прогресс
@@ -31,10 +31,10 @@ crates/
   sorter-app/               # Slint-приложение
     ui/app.slint            # окно, 5 вкладок: «Сортировка», «Настройки», «Журнал»; «Обзор»/«Поиск» — заглушки
     src/main.rs             # точка входа
-    src/controller.rs       # AppState, потоки, Timer, команды UI, диалог подтверждения
+    src/controller.rs       # AppState, потоки, Timer, команды UI (включая группы фильтров), диалог подтверждения
     src/i18n.rs             # RU/EN словари, тест паритета
     src/journal_view.rs     # форматирование журнала: статусы, счётчики, причины, итог отката, предупреждения Program Files/PATH (+ тесты)
-    src/settings_form.rs    # разбор шаблонов/чисел, проверка языка имён в датированных подпапках (+ тесты)
+    src/settings_form.rs    # разбор/канонизация шаблонов (`.txt` → `*.txt`, дедупликация), чисел, проверка языка имён (+ тесты)
     i18n/ru.json, en.json
 docs/                       # требования, дизайн, статус, roadmap, разработка
 docs/assets/                # скриншоты для README
@@ -57,8 +57,8 @@ UI (Slint callbacks)
 - Анализ: `build_plan` → `SortPlan` (элементы, вложения, конфликты, сводка).
 - Выполнение: `execute_plan` пишет журнал до каждого перемещения (`moving` → действие → `moved`), делает backup вытесненной цели при `overwrite`, поддерживает отмену.
 - Откат: `undo_operation` идёт в обратном порядке и проверяет `target_missing`, `source_exists`, `type_changed`, `modified_after_move` (размер, mtime, SHA-256); `undo_block_reason` заранее отвечает, можно ли откатывать операцию. `program_files_operations` находит старые операции в Program Files, которые ещё можно откатить (откат разрешён для восстановления файлов).
-- Фильтры: `scan::filter_decision` — `exclude_globs` (оставить на месте) важнее `include_globs`; файл вне `include_globs` получает `FileType::Other` → `<дата>/Прочее`, временные файлы следуют за ним; вложенные папки в «Прочее» не переносятся.
-- Program Files: `PathGuard::check` безусловно блокирует Program Files / Program Files (x86) / ProgramW6432; `missing_program_files_path_entries` (при старте) ищет отсутствующие каталоги Program Files в `PATH`; `PATH` и реестр не изменяются, при старте и в «Журнале» показывается предупреждение с предложением откатить старые операции.
+- Фильтры: `scan::filter_decision` — исключение (`exclude_groups`/`exclude_globs`) важнее включения; включение — OR выбранных групп типов (`include_groups`) и ручных шаблонов (`include_globs`, `.txt` = `*.txt`); не прошедшие получают `FileType::Other` → `<дата>/Прочее`; временные файлы следуют за постоянным; вложенные папки группами не фильтруются и в «Прочее» не переносятся. `config::normalize_glob_list`/`normalize_group_list` удаляют повторы, `AppConfig::normalize` мигрирует v1→v2.
+- Program Files и PATH: `PathGuard::check` безусловно блокирует Program Files / Program Files (x86) / ProgramW6432; `missing_path_entries` (при старте) ищет любые отсутствующие каталоги `PATH`; `PATH` и реестр не изменяются, при старте и в «Журнале» показывается предупреждение (о старых операциях в Program Files и отсутствующих каталогах `PATH`) с предложением откатить старые операции.
 - Настройки: изменения сразу применяются к `config.json` в памяти; текстовые поля (шаблоны, лимиты) сохраняются с задержкой 400 мс после последнего ввода, при закрытии окна/смене папки/вкладки изменения сбрасываются на диск принудительно. Невалидный ввод показывает ошибку и откатывает поле к последнему сохранённому значению.
 - При старте `Journal::recover_running()` сверяет незавершённые операции с файловой системой.
 
@@ -67,7 +67,8 @@ UI (Slint callbacks)
 - Только перемещение, без удаления пользовательских файлов; перезапись сохраняет старый файл в `backups/<op_id>/`.
 - Перед реальными операциями — план и подтверждение; откат и удаление папки из списка — через диалог подтверждения.
 - Системные каталоги блокируются в ядре; Program Files и Program Files (x86) запрещены всегда, без переопределения из UI или конфига. Старые операции в Program Files можно только откатить (вернуть файлы).
-- `PATH` и реестр приложение не изменяет; отсутствующие каталоги Program Files в `PATH` — только предупреждение.
+- `PATH` и реестр приложение не изменяет; отсутствующие каталоги `PATH` (в любом месте) — только предупреждение.
+- Базовая настройка папки включает все группы фильтров (`include_groups` = 16 типов); фильтры-группы и ручные шаблоны объединяются, повторы не дублируются.
 - Временные файлы следуют за постоянным; сироты пропускаются.
 - Папки с именем ровно из 4 цифр (`YYYY`) считаются контейнерами дат и не перемещаются.
 - Тесты файловых операций — только во временных каталогах.

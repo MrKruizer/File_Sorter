@@ -609,6 +609,7 @@ mod tests {
         set_mtime(&excluded, 1_600_000_000);
 
         let mut settings = FolderSettings::new(&parent);
+        settings.include_groups.clear();
         settings.include_globs = vec!["*.txt".to_owned()];
         settings.exclude_globs = vec!["secret*".to_owned()];
         let plan = build_plan(&parent, &settings, &guard).expect("plan");
@@ -631,6 +632,36 @@ mod tests {
         assert!(
             plan.skipped.iter().any(|entry| entry.name == "secret.log"),
             "excluded file must stay in place"
+        );
+    }
+
+    #[test]
+    fn unselected_filter_groups_target_other_folder() {
+        let (_base, parent, guard) = setup();
+        let photo = parent.join("photo.jpg");
+        write_file(&photo, b"jpg");
+        set_mtime(&photo, 1_600_000_000);
+        let txt = parent.join("a.txt");
+        write_file(&txt, b"text");
+        set_mtime(&txt, 1_600_000_000);
+
+        let mut settings = FolderSettings::new(&parent);
+        settings.include_groups = vec!["photo".to_owned()];
+        let plan = build_plan(&parent, &settings, &guard).expect("plan");
+
+        let photo_item = item(&plan, "photo.jpg");
+        assert_eq!(photo_item.file_type, FileType::Photo);
+        assert!(photo_item.target.ends_with("Фото/photo.jpg"));
+
+        let txt_item = item(&plan, "a.txt");
+        assert_eq!(txt_item.file_type, FileType::Other);
+        assert!(
+            txt_item
+                .final_target
+                .as_deref()
+                .is_some_and(|path| path.ends_with("Прочее/a.txt")),
+            "unexpected target: {:?}",
+            txt_item.final_target
         );
     }
 

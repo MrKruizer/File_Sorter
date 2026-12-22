@@ -39,11 +39,13 @@
 - Индекс: `indexes/<first16(sha256(canonical_path_lowercase_on_windows))>.sqlite` (+ `-wal`, `-shm`).
 - Блокировка единственного экземпляра: `<data>/sorter.lock` (PID + время); при старте проверяется, жив ли процесс; stale-lock перезаписывается. (Реализация — `fsutil`/`paths`.)
 
-## Схема `config.json` (version 1)
+## Схема `config.json` (version 2)
+
+Версия 2 (T-023) добавила группы фильтров `include_groups` / `exclude_groups`; миграция v1→v2 выполняется в `AppConfig::normalize` (см. 008).
 
 ```jsonc
 {
-  "version": 1,
+  "version": 2,
   "ui": {
     "language": "ru",                // ru | en — язык интерфейса
     "theme": "system",               // system | light | dark
@@ -59,8 +61,10 @@
       "folder_language": "ru",       // ru | en — имена папок типов и «Папки»/«Folders»
       "include_hidden": false,       // всегда false в UI; поле для полноты/тестов
       "include_system": false,       // всегда false
-      "include_globs": [],           // напр. ["*.pdf"] — если непусто, только подходящие
-      "exclude_globs": [],           // напр. ["*.iso", "temp_*"]
+      "include_globs": [],           // ручные шаблоны: ["*.pdf"]; ".txt" нормализуется в "*.txt"
+      "exclude_globs": [],           // ручные шаблоны: ["*.iso", "temp_*"]
+      "include_groups": ["photo", "video", "audio", "tables", "documents", "presentations", "pdf", "ebooks", "archives", "code", "executables", "fonts", "databases", "design", "three_d", "other"], // все группы по умолчанию
+      "exclude_groups": [],          // выбранные группы для исключения
       "move_subfolders": true,       // вложенные папки → <дата>/Папки
       "type_overrides": {},          // { "ext": "type_id" } — переопределение классификации
       "search": {
@@ -95,7 +99,9 @@
 - `conflict_policy`: по умолчанию `ask` (безопасно); `overwrite` всегда требует подтверждения в UI и сохраняет вытесненный файл в backup.
 - `folder_language`: по умолчанию `ru`; смена влияет только на новые перемещения; UI предупреждает, если в папке уже есть датированные подпапки с другим языком имён.
 - `include_hidden`/`include_system` — не давать включать в UI (требование), оставить в схеме только для тестов/будущего; при чтении принудительно `false` в рабочем режиме.
-- ~~`allow_program_files`~~: поле удалено в T-020 (Program Files и Program Files (x86) запрещены всегда, см. 007). Старые `config.json` с этим полем читаются: неизвестное поле игнорируется и исчезает при следующем сохранении; версия схемы остаётся `1`.
+- ~~`allow_program_files`~~: поле удалено в T-020 (Program Files и Program Files (x86) запрещены всегда, см. 007). Старые `config.json` с этим полем читаются: неизвестное поле игнорируется и исчезает при следующем сохранении.
+- `include_groups`/`exclude_groups`: id файловых типов из `FileType::FILTER_GROUPS` (16 типов, без `folders`); хранятся уникальными в каноническом порядке; по умолчанию `include_groups` = все группы, `exclude_groups` = пусто. Ручные шаблоны и группы объединяются (OR), исключение приоритетнее включения; повторы удаляются при нормализации (см. 008).
+- Миграция `version: 1 → 2`: если у папки `include_globs` пуст — `include_groups` = все группы (эквивалент прежнего «включение не фильтрует»), если непуст — `include_groups` пуст (сохраняется ручное ограничение); `exclude_groups` пуст. Новые папки и сброс настроек получают все группы.
 - `type_overrides`: ключ — расширение без точки в нижнем регистре; значение — id типа из 005; неизвестный id → ошибка валидации (поле игнорируется с предупреждением).
 - `autosort.enabled=false` по умолчанию; при `conflict_policy=ask` headless-режим трактует конфликты как `skip` (никогда не перезаписывает и не спрашивает).
 

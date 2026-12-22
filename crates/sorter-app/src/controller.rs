@@ -9,13 +9,13 @@ use std::time::{Duration, Instant};
 use slint::{ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel, Weak};
 use sorter_core::classify::FileType;
 use sorter_core::config::{
-    load_config, save_config, AppConfig, ConfigNotice, ConflictPolicy, DateSource, FolderLanguage,
-    FolderSettings, UiLanguage,
+    all_filter_group_ids, load_config, normalize_group_list, save_config, AppConfig, ConfigNotice,
+    ConflictPolicy, DateSource, FolderLanguage, FolderSettings, UiLanguage,
 };
 use sorter_core::error::CoreError;
 use sorter_core::execute::{execute_plan, ExecProgress};
 use sorter_core::journal::{ItemState, Journal, OperationRecord, OperationStatus};
-use sorter_core::path_guard::{missing_program_files_path_entries, PathGuard};
+use sorter_core::path_guard::{missing_path_entries, PathGuard};
 use sorter_core::paths::{normalize_path, path_key, DataPaths};
 use sorter_core::plan::{
     build_plan, ConflictChoice, PlanSkipReason, PlanSummary, Resolution, SortPlan,
@@ -25,13 +25,13 @@ use sorter_core::undo::{program_files_operations, undo_block_reason, undo_operat
 
 use crate::i18n::{apply_language, policy_labels, Language, Strings};
 use crate::journal_view::{
-    format_timestamp, format_undo_result, item_status, legacy_program_files_notice,
+    format_timestamp, format_undo_result, item_status, legacy_and_path_notice,
     operation_counts_text, operation_title, operation_tone, reason_label, undo_block_label,
 };
 use crate::settings_form::{
     folder_has_other_language_folders, format_globs, parse_globs, parse_number,
 };
-use crate::{AppWindow, JournalItemRow, JournalRow, PlanRow};
+use crate::{AppWindow, FilterGroupChip, JournalItemRow, JournalRow, PlanRow};
 
 const MAX_PLAN_ROWS: usize = 300;
 const MAX_JOURNAL_ROWS: usize = 500;
@@ -97,7 +97,7 @@ struct AppState {
     journal_selected_id: Option<String>,
     journal_result: Option<(String, i32)>,
     journal_error: Option<String>,
-    missing_program_files_paths: Vec<PathBuf>,
+    missing_paths: Vec<PathBuf>,
 }
 
 pub struct Controller {
@@ -203,7 +203,7 @@ impl Controller {
             journal_selected_id: None,
             journal_result: None,
             journal_error: None,
-            missing_program_files_paths: missing_program_files_path_entries(),
+            missing_paths: missing_path_entries(),
         };
         reload_journal(&mut state);
         update_lang_mismatch(&mut state);
@@ -215,11 +215,9 @@ impl Controller {
         {
             state.journal_selected_id = Some(op_id);
         }
-        if let Some((notice, notice_kind)) = legacy_program_files_notice(
-            state.language,
-            &state.operations,
-            &state.missing_program_files_paths,
-        ) {
+        if let Some((notice, notice_kind)) =
+            legacy_and_path_notice(state.language, &state.operations, &state.missing_paths)
+        {
             let previous_kind = state.result.as_ref().map(|(_, kind)| *kind).unwrap_or(0);
             let text = match state.result.take() {
                 Some((existing, _)) if !existing.is_empty() => format!("{existing} {notice}"),
@@ -359,6 +357,22 @@ impl Controller {
         app.on_settings_exclude_changed(move |text| {
             if let Some(app) = weak.upgrade() {
                 ctrl.settings_glob_changed(&app, false, text.as_str());
+            }
+        });
+
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        app.on_settings_group_toggled(move |include: bool, id: SharedString| {
+            if let Some(app) = weak.upgrade() {
+                ctrl.settings_group_toggled(&app, include, id.as_str());
+            }
+        });
+
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        app.on_settings_groups_set(move |include: bool, all: bool| {
+            if let Some(app) = weak.upgrade() {
+                ctrl.settings_groups_set(&app, include, all);
             }
         });
 
@@ -849,6 +863,91 @@ impl Controller {
         };
         if needs_timer && !self.timer.running() {
             self.start_timer(app);
+        }
+        self.refresh(app);
+    }
+
+    fn settings_group_toggled(&self, app: &AppWindow, include: bool, id: &str) {
+        {
+            let mut state = self.state.borrow_mut();
+            if state.job.is_some() {
+                return;
+            }
+            let Some(path) = state.selected.clone() else {
+                return;
+            };
+            let Some(group_id) = FileType::FILTER_GROUPS
+                .iter()
+                .find(|ty| ty.id() == id)
+                .map(|ty| ty.id().to_owned())
+            else {
+                return;
+            };
+            let changed = {
+                let settings = state.config.ensure_folder(&path);
+                let groups = if include {
+                    &mut settings.include_groups
+                } else {
+                    &mut settings.exclude_groups
+                };
+                let mut updated = groups.clone();
+                if let Some(pos) = updated.iter().position(|existing| existing == &group_id) {
+                    updated.remove(pos);
+                } else {
+                    updated.push(group_id);
+                }
+                let updated = normalize_group_list(&updated);
+                if *groups != updated {
+                    *groups = updated;
+                    true
+                } else {
+                    false
+                }
+            };
+            if changed {
+                invalidate_plan(&mut state, "sort_settings_changed");
+                if persist(&mut state) {
+                    state.settings_saved_note = true;
+                }
+            }
+        }
+        self.refresh(app);
+    }
+
+    fn settings_groups_set(&self, app: &AppWindow, include: bool, all: bool) {
+        {
+            let mut state = self.state.borrow_mut();
+            if state.job.is_some() {
+                return;
+            }
+            let Some(path) = state.selected.clone() else {
+                return;
+            };
+            let target = if all {
+                all_filter_group_ids()
+            } else {
+                Vec::new()
+            };
+            let changed = {
+                let settings = state.config.ensure_folder(&path);
+                let groups = if include {
+                    &mut settings.include_groups
+                } else {
+                    &mut settings.exclude_groups
+                };
+                if *groups != target {
+                    *groups = target;
+                    true
+                } else {
+                    false
+                }
+            };
+            if changed {
+                invalidate_plan(&mut state, "sort_settings_changed");
+                if persist(&mut state) {
+                    state.settings_saved_note = true;
+                }
+            }
         }
         self.refresh(app);
     }
@@ -1784,6 +1883,22 @@ fn build_plan_view(plan: &SortPlan, language: Language, s: &Strings) -> PlanView
     }
 }
 
+fn build_group_chip_rows(
+    settings: &FolderSettings,
+    selected: &[String],
+) -> [Vec<FilterGroupChip>; 4] {
+    let chips = FileType::FILTER_GROUPS.iter().map(|ty| FilterGroupChip {
+        id: SharedString::from(ty.id()),
+        label: SharedString::from(ty.folder_name(settings.folder_language)),
+        selected: selected.iter().any(|group| group == ty.id()),
+    });
+    let mut rows: [Vec<FilterGroupChip>; 4] = Default::default();
+    for (index, chip) in chips.enumerate() {
+        rows[index / 4].push(chip);
+    }
+    rows
+}
+
 fn build_journal_item_rows(op: &OperationRecord, s: &Strings) -> (Vec<JournalItemRow>, usize) {
     let mut rows = Vec::new();
     let mut total = 0usize;
@@ -2034,6 +2149,16 @@ fn refresh_all(app: &AppWindow, state: &AppState) {
         app.set_settings_index_content(settings.search.index_content);
         app.set_settings_folder_lang_index(folder_lang_index(settings.folder_language));
         app.set_settings_lang_mismatch(state.lang_mismatch);
+        let [inc0, inc1, inc2, inc3] = build_group_chip_rows(&settings, &settings.include_groups);
+        app.set_include_group_row0(ModelRc::new(VecModel::from(inc0)));
+        app.set_include_group_row1(ModelRc::new(VecModel::from(inc1)));
+        app.set_include_group_row2(ModelRc::new(VecModel::from(inc2)));
+        app.set_include_group_row3(ModelRc::new(VecModel::from(inc3)));
+        let [exc0, exc1, exc2, exc3] = build_group_chip_rows(&settings, &settings.exclude_groups);
+        app.set_exclude_group_row0(ModelRc::new(VecModel::from(exc0)));
+        app.set_exclude_group_row1(ModelRc::new(VecModel::from(exc1)));
+        app.set_exclude_group_row2(ModelRc::new(VecModel::from(exc2)));
+        app.set_exclude_group_row3(ModelRc::new(VecModel::from(exc3)));
         app.set_settings_include_error(SharedString::from(
             state.settings_errors.include.clone().unwrap_or_default(),
         ));
@@ -2067,6 +2192,15 @@ fn refresh_all(app: &AppWindow, state: &AppState) {
         app.set_settings_exclude_error(SharedString::default());
         app.set_settings_max_size_error(SharedString::default());
         app.set_settings_max_text_error(SharedString::default());
+        let empty = || ModelRc::new(VecModel::from(Vec::<FilterGroupChip>::new()));
+        app.set_include_group_row0(empty());
+        app.set_include_group_row1(empty());
+        app.set_include_group_row2(empty());
+        app.set_include_group_row3(empty());
+        app.set_exclude_group_row0(empty());
+        app.set_exclude_group_row1(empty());
+        app.set_exclude_group_row2(empty());
+        app.set_exclude_group_row3(empty());
         app.set_settings_status_text(SharedString::default());
         app.set_settings_status_kind(0);
     }
@@ -2164,13 +2298,10 @@ fn refresh_all(app: &AppWindow, state: &AppState) {
         app.set_journal_item_rows(ModelRc::new(VecModel::from(Vec::<JournalItemRow>::new())));
         app.set_journal_items_note(SharedString::default());
     }
-    let journal_notice = legacy_program_files_notice(
-        state.language,
-        &state.operations,
-        &state.missing_program_files_paths,
-    )
-    .map(|(text, _)| text)
-    .unwrap_or_default();
+    let journal_notice =
+        legacy_and_path_notice(state.language, &state.operations, &state.missing_paths)
+            .map(|(text, _)| text)
+            .unwrap_or_default();
     app.set_journal_notice_text(SharedString::from(journal_notice));
     let journal_result = state
         .journal_result
