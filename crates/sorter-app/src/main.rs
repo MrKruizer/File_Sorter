@@ -15,8 +15,11 @@ use controller::Controller;
 use std::rc::Rc;
 
 fn main() -> Result<(), slint::PlatformError> {
+    let portable = std::env::args_os()
+        .skip(1)
+        .any(|arg| arg == std::ffi::OsStr::new("--portable"));
     let app = AppWindow::new()?;
-    let controller = Rc::new(Controller::new());
+    let controller = Rc::new(Controller::new(portable));
     controller.bind(&app);
     app.run()
 }

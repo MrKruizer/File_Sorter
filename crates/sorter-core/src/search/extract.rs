@@ -6,7 +6,7 @@
 //! Extraction never fails the whole indexing run: problems are reported as a
 //! [`ContentState`] plus an error message on the file record.
 
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::Read;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
@@ -110,17 +110,25 @@ impl ExtractedText {
 
 /// Extracts indexable text from `path`.
 ///
-/// `size` is the file size in bytes from the directory scan; files above
+/// The current on-disk metadata is authoritative (a size from the index may
+/// be stale): symlinks and non-regular files are skipped, and files above
 /// `max_file_size_bytes` are not opened. `max_text_bytes` limits the amount
 /// of extracted text (cut on a UTF-8 character boundary).
 pub fn extract_text(
     path: &Path,
     file_type: FileType,
-    size: u64,
+    _size: u64,
     max_file_size_bytes: u64,
     max_text_bytes: usize,
 ) -> ExtractedText {
-    if size > max_file_size_bytes {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) => return ExtractedText::error(err.to_string()),
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return ExtractedText::state(ContentState::Skipped);
+    }
+    if meta.len() > max_file_size_bytes {
         return ExtractedText::state(ContentState::TooBig);
     }
     let ext = extension_of(path);
@@ -208,6 +216,9 @@ pub fn decode_text(bytes: &[u8]) -> Option<String> {
     }
     if let Some(encoding) = guess_utf16_without_bom(bytes) {
         let (text, _, _) = encoding.decode(bytes);
+        if !looks_like_decoded_text(&text) {
+            return None;
+        }
         return Some(text.into_owned());
     }
     if bytes.contains(&0) {
@@ -277,6 +288,20 @@ fn guess_utf16_without_bom(bytes: &[u8]) -> Option<&'static encoding_rs::Encodin
     } else {
         None
     }
+}
+
+/// Rejects NUL-pattern lookalikes that decode to mostly control characters or
+/// replacement characters (a common failure mode of BOM-less UTF-16 guessing).
+fn looks_like_decoded_text(text: &str) -> bool {
+    let mut total = 0usize;
+    let mut suspicious = 0usize;
+    for ch in text.chars().take(1024) {
+        total += 1;
+        if ch == '\u{FFFD}' || (ch.is_control() && !matches!(ch, '\n' | '\r' | '\t')) {
+            suspicious += 1;
+        }
+    }
+    total > 0 && suspicious * 10 <= total
 }
 
 fn normalize_newlines(text: &str) -> String {
@@ -385,21 +410,45 @@ where
         .filter(|name| predicate(name))
         .map(str::to_owned)
         .collect();
-    names.sort();
+    sort_part_names(&mut names);
     names
+}
+
+/// Sorts OOXML part names by their numeric suffix so that `slide2.xml` comes
+/// before `slide10.xml` (plain lexicographic order would put `slide10` first).
+fn sort_part_names(names: &mut [String]) {
+    names.sort_by(|a, b| {
+        part_sort_key(a)
+            .cmp(&part_sort_key(b))
+            .then_with(|| a.cmp(b))
+    });
+}
+
+fn part_sort_key(name: &str) -> (String, u64) {
+    let stem = name.strip_suffix(".xml").unwrap_or(name);
+    let (prefix, digits) = match stem.rfind(|ch: char| !ch.is_ascii_digit()) {
+        Some(index) => (&stem[..=index], &stem[index + 1..]),
+        None => ("", stem),
+    };
+    let number = if digits.is_empty() {
+        0
+    } else {
+        digits.parse::<u64>().unwrap_or(u64::MAX)
+    };
+    (prefix.to_owned(), number)
 }
 
 fn extract_docx(path: &Path, max_text_bytes: usize) -> ExtractedText {
     let result = (|| -> Result<String, String> {
         let mut archive = open_zip(path)?;
+        if !archive.file_names().any(|name| name == "word/document.xml") {
+            return Err("word/document.xml is missing".to_owned());
+        }
         let names = zip_entry_names(&archive, |name| {
             name == "word/document.xml"
                 || (name.starts_with("word/header") && name.ends_with(".xml"))
                 || (name.starts_with("word/footer") && name.ends_with(".xml"))
         });
-        if names.is_empty() {
-            return Err("word/document.xml is missing".to_owned());
-        }
         let mut budget = 0u64;
         let mut output = String::new();
         for name in names {
@@ -1020,5 +1069,85 @@ mod tests {
         assert_eq!(result.state, ContentState::Ok, "{result:?}");
         let text = result.text.expect("text");
         assert!(text.contains("Hello Sorter PDF"), "{text}");
+    }
+
+    #[test]
+    fn actual_file_size_and_symlinks_are_checked() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pdf = write(&dir, "big.pdf", &minimal_pdf("Hello Sorter PDF"));
+        let actual = fs::metadata(&pdf).expect("metadata").len();
+        assert!(actual > 64);
+        // A stale size passed by the caller must not bypass the byte limit.
+        let result = extract_text(&pdf, FileType::Pdf, 1, 64, 1024);
+        assert_eq!(result.state, ContentState::TooBig, "{result:?}");
+
+        #[cfg(unix)]
+        {
+            let real = write(&dir, "real.txt", b"secret outside content");
+            let link = dir.path().join("link.txt");
+            std::os::unix::fs::symlink(&real, &link).expect("symlink");
+            let result = extract(&link, FileType::Documents);
+            assert_eq!(result.state, ContentState::Skipped, "{result:?}");
+            assert!(result.text.is_none());
+        }
+    }
+
+    #[test]
+    fn utf16_lookalikes_with_control_bytes_are_binary() {
+        let bytes = [0x01, 0x00, 0x02, 0x00, 0x03, 0x00, 0x04, 0x00];
+        assert!(decode_text(&bytes).is_none());
+
+        // Genuine BOM-less UTF-16LE text still decodes.
+        let sample = "Hello UTF-16 text without BOM";
+        let encoded_le: Vec<u8> = sample
+            .encode_utf16()
+            .flat_map(|unit| unit.to_le_bytes())
+            .collect();
+        assert_eq!(decode_text(&encoded_le).as_deref(), Some(sample));
+    }
+
+    #[test]
+    fn docx_requires_document_xml_even_with_header() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("header-only.docx");
+        let header = br#"<?xml version="1.0" encoding="UTF-8"?>
+<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>Header only</w:t></w:r></w:p></w:hdr>"#;
+        build_zip(
+            &path,
+            &[
+                ("[Content_Types].xml", b"<Types/>"),
+                ("word/header1.xml", header),
+            ],
+        );
+        let result = extract(&path, FileType::Documents);
+        assert_eq!(result.state, ContentState::Error, "{result:?}");
+        assert!(result
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("word/document.xml")));
+    }
+
+    #[test]
+    fn ooxml_parts_are_sorted_naturally() {
+        let mut names = vec![
+            "ppt/slides/slide10.xml".to_owned(),
+            "ppt/slides/slide2.xml".to_owned(),
+            "ppt/slides/slide1.xml".to_owned(),
+            "word/header10.xml".to_owned(),
+            "word/header2.xml".to_owned(),
+            "word/document.xml".to_owned(),
+        ];
+        sort_part_names(&mut names);
+        assert_eq!(
+            names,
+            vec![
+                "ppt/slides/slide1.xml",
+                "ppt/slides/slide2.xml",
+                "ppt/slides/slide10.xml",
+                "word/document.xml",
+                "word/header2.xml",
+                "word/header10.xml",
+            ]
+        );
     }
 }

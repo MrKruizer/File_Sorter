@@ -24,7 +24,7 @@ use sorter_core::plan::{
 };
 use sorter_core::scan::{EntryKind, SkipReason};
 use sorter_core::search::index::{
-    IndexOptions, IndexProgress, IndexReport, IndexStats, SearchIndex,
+    delete_index, IndexOptions, IndexProgress, IndexReport, IndexStats, SearchIndex,
 };
 use sorter_core::search::query::{
     MatchMode, SearchHit, SearchMode, SearchProgress, SearchQuery, SearchResults,
@@ -228,8 +228,8 @@ pub struct Controller {
 }
 
 impl Controller {
-    pub fn new() -> Self {
-        let paths = DataPaths::resolve(false);
+    pub fn new(portable: bool) -> Self {
+        let paths = DataPaths::resolve(portable);
         let guard = PathGuard::new(paths.root.clone());
         let mut notices: Vec<(String, i32)> = Vec::new();
         if let Err(err) = paths.ensure_dirs() {
@@ -929,6 +929,7 @@ impl Controller {
             flush_settings_save(&mut state);
             app.set_active_tab(index);
             app.set_folders_open(false);
+            app.set_search_type_open(false);
             if index == 4 {
                 reload_journal(&mut state);
             }
@@ -984,13 +985,15 @@ impl Controller {
     }
 
     fn select_folder(&self, app: &AppWindow, index: usize) {
-        let overview_spawned = {
+        let worker_spawned = {
             let mut state = self.state.borrow_mut();
             flush_settings_save(&mut state);
             let folders = saved_folders(&state.config);
             let Some(path) = folders.get(index).cloned() else {
                 return;
             };
+            app.set_folders_open(false);
+            app.set_search_type_open(false);
             state.settings_general = false;
             let same = state
                 .selected
@@ -1021,7 +1024,7 @@ impl Controller {
         };
         sync_settings_text(app, &self.state.borrow());
         self.refresh(app);
-        if overview_spawned {
+        if worker_spawned {
             self.start_timer(app);
         }
     }
@@ -1039,7 +1042,7 @@ impl Controller {
     }
 
     fn add_folder(&self, app: &AppWindow, path_text: &str) {
-        let overview_spawned = {
+        let worker_spawned = {
             let mut state = self.state.borrow_mut();
             flush_settings_save(&mut state);
             let s = Strings::load(state.language);
@@ -1082,7 +1085,7 @@ impl Controller {
         };
         sync_settings_text(app, &self.state.borrow());
         self.refresh(app);
-        if overview_spawned {
+        if worker_spawned {
             self.start_timer(app);
         }
     }
@@ -1525,6 +1528,8 @@ impl Controller {
             flush_settings_save(&mut state);
             spawn_search_index(&mut state)
         };
+        app.set_folders_open(false);
+        app.set_search_type_open(false);
         if spawned {
             self.start_timer(app);
         }
@@ -1549,6 +1554,7 @@ impl Controller {
             let mut state = self.state.borrow_mut();
             spawn_search_from_form(&mut state)
         };
+        app.set_search_type_open(false);
         if spawned {
             self.start_timer(app);
         }
@@ -1585,6 +1591,7 @@ impl Controller {
         app.set_search_min_size_text(SharedString::default());
         app.set_search_max_size_text(SharedString::default());
         app.set_search_type_open(false);
+        app.set_folders_open(false);
         self.refresh(app);
     }
 
@@ -1599,6 +1606,7 @@ impl Controller {
             }
             state.search_query = text.to_owned();
             state.search_form_error = None;
+            state.search_error = None;
             state.search_results = None;
             state.search_last_query = None;
             state.search_has_run = false;
@@ -1628,6 +1636,7 @@ impl Controller {
             }
             *target = text.to_owned();
             state.search_form_error = None;
+            state.search_error = None;
         }
         self.refresh(app);
     }
@@ -2262,6 +2271,16 @@ impl Controller {
                     persist(&mut state);
                     reset_overview_state(&mut state);
                     reset_search_state(&mut state);
+                    // The index contains extracted text: do not keep it after
+                    // the folder is removed from the saved list.
+                    if let Err(err) = delete_index(&state.paths, &path) {
+                        if state.settings_save_error.is_none() {
+                            let s = Strings::load(state.language);
+                            state.settings_save_error = Some(
+                                s.format("search_index_delete_error", &[("msg", &err.to_string())]),
+                            );
+                        }
+                    }
                     if app.get_active_tab() == 2 {
                         stats_spawned = spawn_search_stats(&mut state, false);
                     }
@@ -2605,7 +2624,10 @@ fn overview_entry_at(state: &AppState, index: i32) -> Option<DayEntry> {
     let filter = state.overview_type_filter;
     day.entries
         .iter()
-        .filter(|entry| filter.is_none_or(|ty| entry.file_type == ty))
+        .filter(|entry| match filter {
+            Some(ty) => entry.file_type == ty,
+            None => true,
+        })
         .take(state.overview_day_limit)
         .nth(index as usize)
         .cloned()
@@ -2871,9 +2893,9 @@ fn begin_search(
     state.search_result = None;
     state.search_has_run = true;
     state.search_last_query = Some(query.clone());
-    state.search_selected = None;
     state.search_last_click = None;
     if !preserve_results {
+        state.search_selected = None;
         state.search_results = None;
         state.search_display_limit = SEARCH_UI_PAGE;
     }
@@ -3504,8 +3526,6 @@ fn apply_events(state: &mut AppState, events: Vec<WorkerEvent>) {
                         state.search_display_limit =
                             state.search_display_limit.min(results.hits.len());
                         state.search_results = Some(results);
-                        state.search_selected = None;
-                        state.search_last_click = None;
                     }
                     Ok(SearchOutcome::IndexEmpty { stats }) => {
                         state.search_stats = Some(stats);
@@ -4091,7 +4111,10 @@ fn refresh_all(app: &AppWindow, state: &AppState) {
         let filtered: Vec<&DayEntry> = day
             .entries
             .iter()
-            .filter(|entry| filter.is_none_or(|ty| entry.file_type == ty))
+            .filter(|entry| match filter {
+                Some(ty) => entry.file_type == ty,
+                None => true,
+            })
             .collect();
         let total = filtered.len();
         let shown = total.min(state.overview_day_limit);
@@ -4233,10 +4256,10 @@ fn refresh_all(app: &AppWindow, state: &AppState) {
         String::new()
     } else if state.search_stats_loading
         || (state.search_indexing
-            && state
+            && !state
                 .search_stats
                 .as_ref()
-                .is_none_or(|stats| stats.files == 0))
+                .is_some_and(|stats| stats.files > 0))
     {
         if state.search_indexing {
             s.text("search_indexing")

@@ -107,7 +107,7 @@ pub fn format_index_report(s: &Strings, report: &IndexReport) -> (String, i32) {
             2,
         );
     }
-    if report.added_or_updated == 0 {
+    if report.added_or_updated == 0 && report.errors == 0 {
         return (
             s.format(
                 "search_index_actual",
@@ -396,6 +396,12 @@ mod tests {
         let (text, tone) = format_index_report(&en, &report);
         assert_eq!(tone, 1);
         assert!(text.contains("up to date"), "{text}");
+
+        // Scan errors without updates must still be reported as a warning.
+        report.errors = 2;
+        let (text, tone) = format_index_report(&en, &report);
+        assert_eq!(tone, 2);
+        assert!(text.contains("errors 2"), "{text}");
 
         report.cancelled = true;
         report.added_or_updated = 2;

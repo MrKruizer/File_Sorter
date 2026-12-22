@@ -96,7 +96,6 @@ pub fn apply_language(app: &AppWindow, language: Language) {
     app.set_t_language(s.get("language_switch").into());
     app.set_t_only_move(s.get("only_move").into());
     app.set_t_status(s.get("status_ready").into());
-    app.set_t_stub_note(s.get("stub_note").into());
     app.set_t_version(format!("v{}", sorter_core::CORE_VERSION).into());
     app.set_tab_titles(model(
         &s,

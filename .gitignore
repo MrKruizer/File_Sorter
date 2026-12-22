@@ -28,7 +28,7 @@ docs/PROJECT_STATE.md
 # Machine-specific config (keep local; see docs/DEVELOPMENT.md)
 .cargo/config.toml
 
-# Local agent state / cache (human-readable docs/MEMORY.md is tracked)
+# Local agent state / cache (docs/MEMORY.md stays local and is not tracked)
 .opencode/memory/memory.jsonl
 .opencode/probe-ctx.json
 .opencode/cache/

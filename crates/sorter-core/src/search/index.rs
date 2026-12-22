@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 
 use crate::classify::{classify_name, FileType};
 use crate::error::CoreError;
-use crate::paths::{normalize_path, path_key, DataPaths};
+use crate::paths::{is_case_insensitive_fs, normalize_path, path_key, DataPaths};
 
 use super::extract::{
     extension_of, extract_text, ContentState, DEFAULT_MAX_FILE_SIZE_MB, DEFAULT_MAX_TEXT_KB,
@@ -103,6 +103,11 @@ struct ScannedFile {
     ctime: Option<i64>,
 }
 
+struct ScanOutcome {
+    files: Vec<ScannedFile>,
+    errors: usize,
+}
+
 #[derive(Debug, Clone)]
 struct ExistingRow {
     id: i64,
@@ -136,6 +141,7 @@ pub struct SearchIndex {
     data_root: PathBuf,
     path: PathBuf,
     options: IndexOptions,
+    has_options: bool,
 }
 
 impl SearchIndex {
@@ -153,15 +159,16 @@ impl SearchIndex {
         for attempt in 0..2 {
             match open_and_init(&path) {
                 Ok(conn) => {
-                    let options = load_options(&conn)?;
+                    let (options, has_options) = load_options(&conn)?;
                     let root_text = root.to_string_lossy().into_owned();
-                    set_meta(&conn, "root_path", &root_text).map_err(search_error)?;
+                    set_meta_if_changed(&conn, "root_path", &root_text).map_err(search_error)?;
                     return Ok(Self {
                         conn,
                         root,
-                        data_root: data_paths.root.clone(),
+                        data_root: normalize_path(&data_paths.root),
                         path,
                         options,
+                        has_options,
                     });
                 }
                 Err(err) => {
@@ -216,13 +223,29 @@ impl SearchIndex {
     {
         let started = Instant::now();
         // Never index Sorter's own data directory (config, journal, indexes).
-        let files = scan_folder(&self.root, Some(&self.data_root))?;
+        let scan = scan_folder(&self.root, Some(&self.data_root))?;
+        let scan_errors = scan.errors;
+        let files = scan.files;
         let existing = load_existing(&self.conn)?;
         let max_file_size_bytes = options.max_file_size_bytes();
         let max_text_bytes = options.max_text_bytes();
+        // Changing the text limit changes where already indexed files were
+        // truncated, so their text must be extracted again.
+        let reextract_for_text_limit =
+            options.include_content && options.max_text_kb != self.options.max_text_kb;
+
+        // A brand new index has no stored options yet: persist them before the
+        // first batch so that an early cancellation (for example while turning
+        // content indexing off) still reopens with the right mode.
+        if !self.has_options {
+            store_options(&self.conn, options)?;
+            self.options = *options;
+            self.has_options = true;
+        }
 
         let mut report = IndexReport {
             total_files: files.len(),
+            errors: scan_errors,
             ..IndexReport::default()
         };
         let mut seen: HashSet<String> = HashSet::with_capacity(files.len());
@@ -236,7 +259,13 @@ impl SearchIndex {
             }
             seen.insert(file.rel_path.clone());
             let row = existing.get(&file.rel_path);
-            let action = decide_action(row, file, options, max_file_size_bytes);
+            let action = decide_action(
+                row,
+                file,
+                options,
+                max_file_size_bytes,
+                reextract_for_text_limit,
+            );
             match action {
                 UpdateAction::Unchanged => {
                     report.unchanged += 1;
@@ -287,7 +316,10 @@ impl SearchIndex {
         }
         apply_updates(&mut self.conn, &mut updates)?;
 
-        if !report.cancelled {
+        // Missing rows may only be removed after a complete scan: both a
+        // cancellation and unreadable directories make the seen set partial.
+        let complete = !report.cancelled && scan_errors == 0;
+        if complete {
             let missing: Vec<&ExistingRow> = existing
                 .iter()
                 .filter(|(rel_path, _)| !seen.contains(*rel_path))
@@ -295,12 +327,14 @@ impl SearchIndex {
                 .collect();
             remove_rows(&mut self.conn, &missing)?;
             report.removed = missing.len();
+            // Keep the previous options on an incomplete run so that a retry
+            // still detects changed limits and finishes re-extraction.
+            store_options(&self.conn, options)?;
+            self.options = *options;
             set_meta(&self.conn, "last_indexed_at", &unix_now().to_string())
                 .map_err(search_error)?;
         }
 
-        store_options(&self.conn, options)?;
-        self.options = *options;
         report.elapsed_ms = started.elapsed().as_millis();
         Ok(report)
     }
@@ -357,7 +391,7 @@ impl SearchIndex {
         for (old_rel, new_rel) in moves {
             let old_rel = normalize_rel_path(old_rel);
             let new_rel = normalize_rel_path(new_rel);
-            if old_rel == new_rel {
+            if old_rel == new_rel || !is_safe_rel_path(&old_rel) || !is_safe_rel_path(&new_rel) {
                 continue;
             }
             let exists: Option<i64> = tx
@@ -425,6 +459,7 @@ fn decide_action(
     file: &ScannedFile,
     options: &IndexOptions,
     max_file_size_bytes: u64,
+    reextract_for_text_limit: bool,
 ) -> UpdateAction {
     let Some(row) = row else {
         return if options.include_content {
@@ -454,6 +489,9 @@ fn decide_action(
         Some(ContentState::TooBig) if file.size <= max_file_size_bytes => UpdateAction::Extract,
         Some(ContentState::Ok) | Some(ContentState::OcrOk) if file.size > max_file_size_bytes => {
             UpdateAction::SetState(ContentState::TooBig)
+        }
+        Some(ContentState::Ok) | Some(ContentState::OcrOk) if reextract_for_text_limit => {
+            UpdateAction::Extract
         }
         _ => UpdateAction::Unchanged,
     }
@@ -596,19 +634,34 @@ fn load_existing(conn: &Connection) -> Result<HashMap<String, ExistingRow>, Core
 
 /// Walks `root` recursively (without symlinks, hidden and system files, and
 /// skipping `skip` and everything below it).
-fn scan_folder(root: &Path, skip: Option<&Path>) -> Result<Vec<ScannedFile>, CoreError> {
+fn scan_folder(root: &Path, skip: Option<&Path>) -> Result<ScanOutcome, CoreError> {
     let overrides = BTreeMap::new();
     let mut files = Vec::new();
+    let mut errors = 0usize;
     let mut stack: Vec<(PathBuf, String)> = vec![(root.to_path_buf(), String::new())];
     while let Some((dir, prefix)) = stack.pop() {
         let entries = match fs::read_dir(&dir) {
             Ok(entries) => entries,
             Err(err) if prefix.is_empty() => return Err(CoreError::Io(err)),
-            Err(_) => continue,
-        };
-        for entry in entries.flatten() {
-            let Ok(file_type) = entry.file_type() else {
+            Err(_) => {
+                errors += 1;
                 continue;
+            }
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(_) => {
+                    errors += 1;
+                    continue;
+                }
+            };
+            let file_type = match entry.file_type() {
+                Ok(file_type) => file_type,
+                Err(_) => {
+                    errors += 1;
+                    continue;
+                }
             };
             if file_type.is_symlink() {
                 continue;
@@ -616,7 +669,7 @@ fn scan_folder(root: &Path, skip: Option<&Path>) -> Result<Vec<ScannedFile>, Cor
             let name = entry.file_name().to_string_lossy().into_owned();
             let path = entry.path();
             if let Some(skip) = skip {
-                if path == skip || path.starts_with(skip) {
+                if is_same_or_child(&path, skip) {
                     continue;
                 }
             }
@@ -626,13 +679,25 @@ fn scan_folder(root: &Path, skip: Option<&Path>) -> Result<Vec<ScannedFile>, Cor
                 format!("{prefix}/{name}")
             };
             if file_type.is_dir() {
-                let Ok(meta) = entry.metadata() else { continue };
+                let meta = match entry.metadata() {
+                    Ok(meta) => meta,
+                    Err(_) => {
+                        errors += 1;
+                        continue;
+                    }
+                };
                 if hidden_or_system(&name, &meta) {
                     continue;
                 }
                 stack.push((path, rel_path));
             } else if file_type.is_file() {
-                let Ok(meta) = entry.metadata() else { continue };
+                let meta = match entry.metadata() {
+                    Ok(meta) => meta,
+                    Err(_) => {
+                        errors += 1;
+                        continue;
+                    }
+                };
                 if hidden_or_system(&name, &meta) {
                     continue;
                 }
@@ -652,7 +717,22 @@ fn scan_folder(root: &Path, skip: Option<&Path>) -> Result<Vec<ScannedFile>, Cor
         }
     }
     files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
-    Ok(files)
+    Ok(ScanOutcome { files, errors })
+}
+
+/// Case-aware same-or-descendant check used to skip Sorter's data directory.
+fn is_same_or_child(path: &Path, base: &Path) -> bool {
+    if is_case_insensitive_fs() {
+        let path = path.to_string_lossy().replace('\\', "/").to_lowercase();
+        let base = base.to_string_lossy().replace('\\', "/").to_lowercase();
+        let base = base.trim_end_matches('/');
+        path == base
+            || path
+                .strip_prefix(base)
+                .is_some_and(|rest| rest.starts_with('/'))
+    } else {
+        path == base || path.starts_with(base)
+    }
 }
 
 fn hidden_or_system(name: &str, meta: &fs::Metadata) -> bool {
@@ -702,6 +782,20 @@ fn unix_now() -> i64 {
 
 fn normalize_rel_path(rel: &str) -> String {
     rel.replace('\\', "/")
+}
+
+/// True when `rel` consists only of normal path segments (no `..`, root or
+/// drive prefixes), so joining it to the index root cannot escape it.
+fn is_safe_rel_path(rel: &str) -> bool {
+    !rel.is_empty()
+        && rel.split('/').all(|part| {
+            if part.is_empty() || part == "." || part == ".." || part.contains('\\') {
+                return false;
+            }
+            let mut components = Path::new(part).components();
+            matches!(components.next(), Some(std::path::Component::Normal(_)))
+                && components.next().is_none()
+        })
 }
 
 fn search_error(err: impl std::fmt::Display) -> CoreError {
@@ -793,8 +887,8 @@ fn init_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
             tokenize = 'unicode61 remove_diacritics 2'
         );",
     )?;
-    set_meta(conn, "schema_version", SEARCH_SCHEMA_VERSION)?;
-    set_meta(conn, "indexer_version", SEARCH_INDEXER_VERSION)?;
+    set_meta_if_changed(conn, "schema_version", SEARCH_SCHEMA_VERSION)?;
+    set_meta_if_changed(conn, "indexer_version", SEARCH_INDEXER_VERSION)?;
     Ok(())
 }
 
@@ -816,10 +910,21 @@ fn set_meta(conn: &Connection, key: &str, value: &str) -> Result<(), rusqlite::E
     Ok(())
 }
 
-fn load_options(conn: &Connection) -> Result<IndexOptions, CoreError> {
+/// Writes metadata only when the value changed, so opening an existing index
+/// for stats or search does not take a write lock or touch the file.
+fn set_meta_if_changed(conn: &Connection, key: &str, value: &str) -> Result<(), rusqlite::Error> {
+    if get_meta(conn, key)?.as_deref() == Some(value) {
+        return Ok(());
+    }
+    set_meta(conn, key, value)
+}
+
+fn load_options(conn: &Connection) -> Result<(IndexOptions, bool), CoreError> {
     let mut options = IndexOptions::default();
+    let mut has_options = false;
     if let Some(value) = get_meta(conn, "include_content").map_err(search_error)? {
         options.include_content = value != "0";
+        has_options = true;
     }
     if let Some(value) = get_meta(conn, "max_file_size_mb").map_err(search_error)? {
         if let Ok(parsed) = value.parse::<u64>() {
@@ -831,7 +936,7 @@ fn load_options(conn: &Connection) -> Result<IndexOptions, CoreError> {
             options.max_text_kb = parsed;
         }
     }
-    Ok(options)
+    Ok((options, has_options))
 }
 
 fn store_options(conn: &Connection, options: &IndexOptions) -> Result<(), CoreError> {
@@ -870,7 +975,7 @@ mod tests {
     #![allow(deprecated)]
 
     use super::*;
-    use crate::search::query::{MatchMode, SearchMode, SearchQuery};
+    use crate::search::query::{SearchMode, SearchQuery};
     use std::time::UNIX_EPOCH;
 
     fn write_file(path: &Path, bytes: &[u8], mtime_secs: u64) {
@@ -1262,7 +1367,204 @@ mod tests {
         );
         assert!(index.index_path().exists());
         assert!(search_names(&index, "a", SearchMode::Name).contains(&"a.txt".to_owned()));
-        let _ = MatchMode::All;
+    }
+
+    #[test]
+    fn text_limit_change_reextracts_and_cancelled_run_keeps_previous_options() {
+        let base = tempfile::tempdir().expect("tempdir");
+        let data = DataPaths::at(base.path().join("data"));
+        let root = base.path().join("Downloads");
+        fs::create_dir_all(&root).expect("mkdir");
+        let mut long = vec![b'a'; 1500];
+        long.extend_from_slice(b" tailneedle");
+        write_file(&root.join("long.txt"), &long, 1_700_000_000);
+        write_file(&root.join("short.txt"), b"short text", 1_700_000_001);
+
+        let mut index = open(&data, &root);
+        let small = IndexOptions {
+            include_content: true,
+            max_file_size_mb: 20,
+            max_text_kb: 1,
+        };
+        let first = index
+            .reindex(&small, &AtomicBool::new(false), |_| {})
+            .expect("first reindex");
+        assert_eq!(first.total_files, 2);
+        assert_eq!(first.extracted, 2);
+        assert!(search_names(&index, "tailneedle", SearchMode::Content).is_empty());
+
+        // Raising the text limit must re-extract already indexed files even
+        // though their size and mtime did not change.
+        let larger = IndexOptions {
+            max_text_kb: 2,
+            ..small
+        };
+        let report = index
+            .reindex(&larger, &AtomicBool::new(false), |_| {})
+            .expect("reindex with larger text limit");
+        assert_eq!(report.extracted, 2);
+        assert_eq!(report.unchanged, 0);
+        assert_eq!(index.options(), larger);
+        assert_eq!(
+            search_names(&index, "tailneedle", SearchMode::Content),
+            vec!["long.txt"]
+        );
+
+        // A no-op run after the new limit is applied stays incremental.
+        let report = index
+            .reindex(&larger, &AtomicBool::new(false), |_| {})
+            .expect("no-op reindex");
+        assert_eq!(report.extracted, 0);
+        assert_eq!(report.unchanged, 2);
+
+        // If a limit change is cancelled, the previous options stay active so
+        // the next retry re-extracts truncated files instead of skipping them.
+        let even_larger = IndexOptions {
+            max_text_kb: 3,
+            ..small
+        };
+        let cancel = AtomicBool::new(true);
+        let report = index
+            .reindex(&even_larger, &cancel, |_| {})
+            .expect("cancelled reindex");
+        assert!(report.cancelled);
+        assert_eq!(index.options(), larger);
+        let report = index
+            .reindex(&even_larger, &AtomicBool::new(false), |_| {})
+            .expect("retry reindex");
+        assert_eq!(report.extracted, 2);
+        assert_eq!(index.options(), even_larger);
+    }
+
+    #[test]
+    fn reopening_an_initialized_index_does_not_write() {
+        let base = tempfile::tempdir().expect("tempdir");
+        let data = DataPaths::at(base.path().join("data"));
+        let root = base.path().join("Downloads");
+        fs::create_dir_all(&root).expect("mkdir");
+        write_file(&root.join("a.txt"), b"alpha", 1_700_000_000);
+        let total_changes = |index: &SearchIndex| -> i64 {
+            index
+                .connection()
+                .query_row("SELECT total_changes()", [], |row| row.get(0))
+                .expect("total_changes")
+        };
+        let mut index = open(&data, &root);
+        index
+            .reindex(&IndexOptions::default(), &AtomicBool::new(false), |_| {})
+            .expect("reindex");
+        assert!(total_changes(&index) > 0);
+        drop(index);
+
+        let reopened = open(&data, &root);
+        assert_eq!(
+            total_changes(&reopened),
+            0,
+            "stats/search opens must not write to an initialized index"
+        );
+        assert_eq!(reopened.stats().expect("stats").files, 1);
+    }
+
+    #[test]
+    fn first_cancelled_run_keeps_disabled_content_mode_after_reopen() {
+        let base = tempfile::tempdir().expect("tempdir");
+        let data = DataPaths::at(base.path().join("data"));
+        let root = base.path().join("Downloads");
+        fs::create_dir_all(&root).expect("mkdir");
+        write_file(&root.join("a.txt"), b"Rust content", 1_700_000_000);
+
+        let mut index = open(&data, &root);
+        let disabled = IndexOptions {
+            include_content: false,
+            ..IndexOptions::default()
+        };
+        let report = index
+            .reindex(&disabled, &AtomicBool::new(true), |_| {})
+            .expect("cancelled first reindex");
+        assert!(report.cancelled);
+        assert_eq!(index.options(), disabled);
+        drop(index);
+
+        let reopened = open(&data, &root);
+        assert_eq!(reopened.options(), disabled);
+
+        // Case-sensitive on-the-fly content search must not read files when
+        // content indexing is disabled, even after the early cancellation.
+        let mut query = SearchQuery::new("Rust");
+        query.mode = SearchMode::Content;
+        query.case_sensitive = true;
+        let mut progress = |_| {};
+        let results = reopened
+            .search(&query, &AtomicBool::new(false), &mut progress)
+            .expect("search");
+        assert!(results.hits.is_empty());
+    }
+
+    #[test]
+    fn remap_relocated_rejects_unsafe_paths() {
+        let base = tempfile::tempdir().expect("tempdir");
+        let data = DataPaths::at(base.path().join("data"));
+        let root = base.path().join("Downloads");
+        fs::create_dir_all(&root).expect("mkdir");
+        write_file(&root.join("a.txt"), b"alpha", 1_700_000_000);
+        let mut index = open(&data, &root);
+        index
+            .reindex(&IndexOptions::default(), &AtomicBool::new(false), |_| {})
+            .expect("reindex");
+
+        let updated = index
+            .remap_relocated(&[
+                ("a.txt".to_owned(), "../outside.txt".to_owned()),
+                ("a.txt".to_owned(), "/absolute.txt".to_owned()),
+            ])
+            .expect("remap");
+        assert_eq!(updated, 0);
+        assert_eq!(
+            search_names(&index, "alpha", SearchMode::Content),
+            vec!["a.txt"]
+        );
+        assert!(index
+            .connection()
+            .query_row(
+                "SELECT rel_path FROM files WHERE rel_path LIKE '%a.txt'",
+                [],
+                |row| row.get::<_, String>(0)
+            )
+            .is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_subdirectory_does_not_remove_indexed_rows() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = tempfile::tempdir().expect("tempdir");
+        let data = DataPaths::at(base.path().join("data"));
+        let root = base.path().join("Downloads");
+        let sub = root.join("sub");
+        fs::create_dir_all(&sub).expect("mkdir sub");
+        write_file(&sub.join("a.txt"), b"alpha text", 1_700_000_000);
+        let mut index = open(&data, &root);
+        index
+            .reindex(&IndexOptions::default(), &AtomicBool::new(false), |_| {})
+            .expect("reindex");
+
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o000)).expect("chmod 000");
+        if fs::read_dir(&sub).is_ok() {
+            // Running as root (or on a filesystem ignoring permissions).
+            fs::set_permissions(&sub, fs::Permissions::from_mode(0o755)).expect("restore");
+            return;
+        }
+        let report = index
+            .reindex(&IndexOptions::default(), &AtomicBool::new(false), |_| {})
+            .expect("reindex with unreadable directory");
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o755)).expect("restore");
+        assert!(report.errors >= 1);
+        assert_eq!(report.removed, 0, "unreadable dir is not a deletion");
+        assert_eq!(
+            search_names(&index, "alpha", SearchMode::Content),
+            vec!["sub/a.txt"]
+        );
     }
 }
 

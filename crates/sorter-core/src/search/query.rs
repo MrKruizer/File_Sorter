@@ -192,13 +192,13 @@ pub(crate) fn execute_search(
         }
     }
 
-    if query.mode != SearchMode::Name {
+    if query.mode != SearchMode::Name && options.include_content {
         let use_fts = !query.regex && !query.case_sensitive;
         if use_fts {
             let fts_query = build_fts_query(&terms, query.match_mode, query.include_ocr);
             let mut sql = String::from(
                 "SELECT f.id, f.rel_path, f.name, f.ext, f.kind, f.size, f.mtime, \
-                 f.content_state, snippet(files_fts, -1, '', '', '…', 16) \
+                 f.content_state, snippet(files_fts, -1, char(1), char(2), '…', 16) \
                  FROM files_fts JOIN files f ON f.id = files_fts.rowid \
                  WHERE files_fts MATCH ?",
             );
@@ -241,16 +241,13 @@ pub(crate) fn execute_search(
                 if cancel.load(Ordering::Relaxed) {
                     return Err(CoreError::Cancelled);
                 }
-                let (row, snippet) = row.map_err(search_error)?;
-                let snippet = if snippet.trim().is_empty() {
+                let (row, raw_snippet) = row.map_err(search_error)?;
+                let (clean_snippet, ranges) = parse_marked_snippet(&raw_snippet);
+                let snippet = if clean_snippet.trim().is_empty() {
                     None
                 } else {
-                    Some(snippet.replace(['\n', '\t'], " "))
+                    Some(clean_snippet)
                 };
-                let ranges = snippet
-                    .as_deref()
-                    .and_then(|text| term_ranges(text, &terms, false, MatchMode::Any))
-                    .unwrap_or_default();
                 if let Some(&index) = hit_index.get(&row.id) {
                     let hit = &mut hits[index];
                     hit.matched_content = true;
@@ -385,7 +382,15 @@ fn search_error(err: impl std::fmt::Display) -> CoreError {
 fn rel_path_to_path(root: &Path, rel_path: &str) -> PathBuf {
     let mut path = root.to_path_buf();
     for part in rel_path.split('/') {
-        if !part.is_empty() {
+        // Only single normal path components are allowed: a corrupted index or
+        // a bad relocation entry must never escape the indexed root.
+        if part.is_empty() || part == "." || part == ".." || part.contains('\\') {
+            continue;
+        }
+        let mut components = Path::new(part).components();
+        if matches!(components.next(), Some(std::path::Component::Normal(_)))
+            && components.next().is_none()
+        {
             path.push(part);
         }
     }
@@ -411,11 +416,21 @@ fn build_filters(query: &SearchQuery) -> (Vec<String>, Vec<Value>) {
         .filter(|ext| !ext.is_empty())
         .collect();
     if !extensions.is_empty() {
-        let placeholders = vec!["?"; extensions.len()].join(", ");
-        clauses.push(format!("f.ext IN ({placeholders})"));
+        let mut ext_clauses = Vec::with_capacity(extensions.len());
         for ext in extensions {
-            values.push(Value::Text(ext));
+            if ext.contains('.') {
+                ext_clauses.push("lower(f.name) LIKE ? ESCAPE '\\'".to_owned());
+                values.push(Value::Text(format!("%.{}", escape_like(&ext))));
+            } else {
+                ext_clauses.push("f.ext = ?".to_owned());
+                values.push(Value::Text(ext));
+            }
         }
+        clauses.push(format!("({})", ext_clauses.join(" OR ")));
+    } else if !query.extensions.is_empty() {
+        // A non-empty extension filter with only empty/dot tokens matches
+        // nothing rather than silently disabling the filter.
+        clauses.push("0".to_owned());
     }
 
     if let Some(from) = query.date_from {
@@ -439,6 +454,19 @@ fn build_filters(query: &SearchQuery) -> (Vec<String>, Vec<Value>) {
         values.push(Value::Integer(max_size.min(i64::MAX as u64) as i64));
     }
     (clauses, values)
+}
+
+/// Escapes LIKE wildcards so compound extensions like `tar.gz` or user input
+/// containing `%`/`_` are matched literally.
+fn escape_like(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if matches!(ch, '%' | '_' | '\\') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped
 }
 
 fn local_day_start(date: NaiveDate) -> Option<i64> {
@@ -530,8 +558,8 @@ fn term_ranges(
     }
     let folded_haystack;
     let folded_terms: Vec<String>;
-    let (haystack, terms_folded): (&str, Vec<&str>) = if case_sensitive {
-        (haystack, terms.to_vec())
+    let (search_text, terms_folded, original): (&str, Vec<&str>, Option<&str>) = if case_sensitive {
+        (haystack, terms.to_vec(), None)
     } else {
         folded_haystack = haystack.to_lowercase();
         folded_terms = terms
@@ -539,10 +567,8 @@ fn term_ranges(
             .map(|term| term.to_lowercase())
             .filter(|term| !term.is_empty())
             .collect();
-        (
-            &folded_haystack,
-            folded_terms.iter().map(String::as_str).collect(),
-        )
+        let folded_refs: Vec<&str> = folded_terms.iter().map(String::as_str).collect();
+        (&folded_haystack, folded_refs, Some(haystack))
     };
     if terms_folded.is_empty() {
         return None;
@@ -553,7 +579,7 @@ fn term_ranges(
     for term in &terms_folded {
         let mut found = false;
         let mut start = 0usize;
-        while let Some(offset) = haystack[start..].find(term) {
+        while let Some(offset) = search_text[start..].find(term) {
             let match_start = start + offset;
             let match_end = match_start + term.len();
             ranges.push(MatchRange {
@@ -580,7 +606,94 @@ fn term_ranges(
     ranges.sort_by_key(|range| (range.start, range.end));
     ranges.dedup();
     ranges.truncate(20);
+    if let Some(original) = original {
+        if search_text.len() != original.len() {
+            ranges = map_folded_ranges(original, &ranges);
+        }
+    }
     Some(ranges)
+}
+
+/// Maps byte ranges found in `text.to_lowercase()` back to the original text.
+/// Length-changing case mappings (for example `İ` -> `i` + combining dot or
+/// `K` -> `k`) would otherwise yield misplaced or out-of-bounds highlights.
+fn map_folded_ranges(original: &str, ranges: &[MatchRange]) -> Vec<MatchRange> {
+    // (folded_start, folded_end, original_start, original_end) per char.
+    let mut spans: Vec<(usize, usize, usize, usize)> = Vec::new();
+    let mut folded_len = 0usize;
+    for (orig_start, ch) in original.char_indices() {
+        let orig_end = orig_start + ch.len_utf8();
+        let lower_len: usize = ch.to_lowercase().map(char::len_utf8).sum();
+        spans.push((folded_len, folded_len + lower_len, orig_start, orig_end));
+        folded_len += lower_len;
+    }
+    let map_offset = |offset: usize, is_end: bool| -> usize {
+        if offset >= folded_len {
+            return original.len();
+        }
+        let idx = match spans.binary_search_by_key(&offset, |span| span.0) {
+            Ok(index) => index,
+            Err(0) => 0,
+            Err(index) => index - 1,
+        };
+        let (folded_start, folded_end, orig_start, orig_end) = spans[idx];
+        if offset == folded_start {
+            orig_start
+        } else if offset >= folded_end || is_end {
+            orig_end
+        } else {
+            orig_start
+        }
+    };
+    let mut mapped: Vec<MatchRange> = ranges
+        .iter()
+        .filter_map(|range| {
+            let start = map_offset(range.start, false);
+            let end = map_offset(range.end, true);
+            if start < end
+                && end <= original.len()
+                && original.is_char_boundary(start)
+                && original.is_char_boundary(end)
+            {
+                Some(MatchRange { start, end })
+            } else {
+                None
+            }
+        })
+        .collect();
+    mapped.sort_by_key(|range| (range.start, range.end));
+    mapped.dedup();
+    mapped
+}
+
+const SNIPPET_MARK_START: char = '\u{1}';
+const SNIPPET_MARK_END: char = '\u{2}';
+
+/// Removes FTS5 highlight markers from a snippet and returns highlight ranges
+/// inside the cleaned snippet. Markers wrap the exact tokens matched by FTS5,
+/// so highlighting does not depend on substring matching.
+fn parse_marked_snippet(raw: &str) -> (String, Vec<MatchRange>) {
+    let mut text = String::with_capacity(raw.len());
+    let mut ranges = Vec::new();
+    let mut mark_start: Option<usize> = None;
+    for ch in raw.chars() {
+        match ch {
+            SNIPPET_MARK_START => mark_start = Some(text.len()),
+            SNIPPET_MARK_END => {
+                if let Some(start) = mark_start.take() {
+                    if text.len() > start {
+                        ranges.push(MatchRange {
+                            start,
+                            end: text.len(),
+                        });
+                    }
+                }
+            }
+            '\n' | '\t' => text.push(' '),
+            _ => text.push(ch),
+        }
+    }
+    (text, ranges)
 }
 
 fn build_fts_query(terms: &[&str], match_mode: MatchMode, include_ocr: bool) -> String {
@@ -642,7 +755,7 @@ mod tests {
     use crate::search::query::{MatchMode, SearchMode, SearchQuery};
     use std::collections::BTreeMap;
     use std::fs;
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, UNIX_EPOCH};
 
     fn write_with_mtime(path: &Path, bytes: &[u8], unix_seconds: u64) {
         if let Some(parent) = path.parent() {
@@ -1024,6 +1137,231 @@ mod tests {
             classify_name("archive.bin", &overrides),
             FileType::Executables
         );
-        let _ = SystemTime::now();
+    }
+
+    #[test]
+    fn content_search_respects_disabled_content_indexing() {
+        let mut fixture = setup();
+        let disabled = IndexOptions {
+            include_content: false,
+            ..IndexOptions::default()
+        };
+        fixture
+            .index
+            .reindex(&disabled, &AtomicBool::new(false), |_| {})
+            .expect("reindex without content");
+
+        for (regex, case_sensitive) in [(false, true), (true, false)] {
+            let mut query = SearchQuery::new("Rust");
+            query.mode = SearchMode::Content;
+            query.regex = regex;
+            query.case_sensitive = case_sensitive;
+            assert!(
+                run(&fixture, query).hits.is_empty(),
+                "on-the-fly content search must be skipped when index_content is off \
+                 (regex={regex}, case={case_sensitive})"
+            );
+        }
+
+        // Names remain searchable even when content indexing is disabled.
+        let mut query = SearchQuery::new("main");
+        query.mode = SearchMode::Name;
+        assert_eq!(names(&run(&fixture, query)), vec!["main.rs"]);
+    }
+
+    #[test]
+    fn compound_extensions_match_literally_and_escape_like_wildcards() {
+        let mut fixture = setup();
+        write_with_mtime(
+            &fixture.root.join("backup.tar.gz"),
+            b"compressed payload",
+            1_705_276_800u64 + 10,
+        );
+        fixture
+            .index
+            .reindex(&IndexOptions::default(), &AtomicBool::new(false), |_| {})
+            .expect("reindex with archive");
+
+        let mut query = SearchQuery::new("backup");
+        query.mode = SearchMode::Name;
+        query.extensions = vec![".TAR.GZ".to_owned()];
+        assert_eq!(names(&run(&fixture, query)), vec!["backup.tar.gz"]);
+
+        let mut query = SearchQuery::new("backup");
+        query.mode = SearchMode::Name;
+        query.extensions = vec!["gz".to_owned()];
+        assert_eq!(names(&run(&fixture, query)), vec!["backup.tar.gz"]);
+
+        // LIKE wildcards in extension tokens are matched literally.
+        let mut query = SearchQuery::new("backup");
+        query.mode = SearchMode::Name;
+        query.extensions = vec!["t_r.gz".to_owned()];
+        assert!(run(&fixture, query).hits.is_empty());
+
+        let mut query = SearchQuery::new("notes");
+        query.mode = SearchMode::Name;
+        query.extensions = vec!["%.md".to_owned()];
+        assert!(run(&fixture, query).hits.is_empty());
+
+        // A non-empty filter made only of dots/spaces matches nothing.
+        let mut query = SearchQuery::new("notes");
+        query.mode = SearchMode::Name;
+        query.extensions = vec![".".to_owned()];
+        assert!(run(&fixture, query).hits.is_empty());
+    }
+
+    #[test]
+    fn case_fold_highlight_ranges_stay_within_original_text() {
+        let mut fixture = setup();
+        write_with_mtime(
+            &fixture.root.join("İabcX.txt"),
+            b"content with tailneedle",
+            1_705_276_800u64 + 20,
+        );
+        write_with_mtime(
+            &fixture.root.join("Kelvin.md"),
+            b"content with tailneedle",
+            1_705_276_800u64 + 21,
+        );
+        fixture
+            .index
+            .reindex(&IndexOptions::default(), &AtomicBool::new(false), |_| {})
+            .expect("reindex unicode names");
+
+        for (term, expected_name, expected_highlight) in [
+            ("abcx", "İabcX.txt", "abcX"),
+            ("kelvin", "Kelvin.md", "Kelvin"),
+        ] {
+            let mut query = SearchQuery::new(term);
+            query.mode = SearchMode::Name;
+            let results = run(&fixture, query);
+            let hit = results
+                .hits
+                .iter()
+                .find(|hit| hit.name == expected_name)
+                .unwrap_or_else(|| panic!("{expected_name} must match {term}"));
+            assert!(!hit.name_ranges.is_empty());
+            for range in &hit.name_ranges {
+                assert!(range.end <= hit.name.len());
+                assert!(hit.name.is_char_boundary(range.start));
+                assert!(hit.name.is_char_boundary(range.end));
+            }
+            let highlighted: String = hit
+                .name_ranges
+                .iter()
+                .map(|range| &hit.name[range.start..range.end])
+                .collect();
+            assert_eq!(highlighted, expected_highlight);
+        }
+
+        // On-the-fly content snippets use original offsets as well.
+        write_with_mtime(
+            &fixture.root.join("upper.txt"),
+            b"prefix TAILNEEDLE suffix",
+            1_705_276_800u64 + 22,
+        );
+        fixture
+            .index
+            .reindex(&IndexOptions::default(), &AtomicBool::new(false), |_| {})
+            .expect("reindex content file");
+        let mut query = SearchQuery::new("tailneedle");
+        query.mode = SearchMode::Content;
+        query.regex = true; // on-the-fly path; regex is case-insensitive by default
+        let results = run(&fixture, query);
+        let hit = results
+            .hits
+            .iter()
+            .find(|hit| hit.name == "upper.txt")
+            .expect("regex content hit");
+        let snippet = hit.snippet.as_deref().expect("snippet");
+        assert!(!hit.snippet_ranges.is_empty());
+        for range in &hit.snippet_ranges {
+            assert!(range.end <= snippet.len());
+            assert!(snippet.is_char_boundary(range.start));
+            assert!(snippet.is_char_boundary(range.end));
+            assert_eq!(snippet[range.start..range.end].to_lowercase(), "tailneedle");
+        }
+    }
+
+    #[test]
+    fn fts_snippet_highlights_matched_tokens_only() {
+        let mut fixture = setup();
+        write_with_mtime(
+            &fixture.root.join("trust.txt"),
+            b"a trusty rust belt",
+            1_705_276_800u64 + 30,
+        );
+        fixture
+            .index
+            .reindex(&IndexOptions::default(), &AtomicBool::new(false), |_| {})
+            .expect("reindex");
+
+        let mut query = SearchQuery::new("rust");
+        query.mode = SearchMode::Content;
+        let results = run(&fixture, query);
+        let hit = results
+            .hits
+            .iter()
+            .find(|hit| hit.name == "trust.txt")
+            .expect("content hit");
+        let snippet = hit.snippet.as_deref().expect("snippet");
+        assert!(!hit.snippet_ranges.is_empty());
+        let highlighted: Vec<&str> = hit
+            .snippet_ranges
+            .iter()
+            .map(|range| &snippet[range.start..range.end])
+            .collect();
+        assert_eq!(highlighted, vec!["rust"]);
+        assert!(!snippet.contains('\u{1}') && !snippet.contains('\u{2}'));
+    }
+
+    #[test]
+    fn unsafe_relative_paths_cannot_escape_the_index_root() {
+        let root = Path::new("/tmp/sorter-root");
+        assert_eq!(
+            rel_path_to_path(root, "../outside.txt"),
+            root.join("outside.txt")
+        );
+        assert_eq!(
+            rel_path_to_path(root, "a/../../outside.txt"),
+            root.join("a").join("outside.txt")
+        );
+        assert_eq!(
+            rel_path_to_path(root, "/etc/passwd"),
+            root.join("etc/passwd")
+        );
+
+        // Corrupted index rows with parent-dir segments must not read files
+        // outside the indexed root during on-the-fly search.
+        let fixture = setup();
+        let outside = fixture._base.path().join("outside-secret.txt");
+        std::fs::write(&outside, "outside secret token").expect("write outside");
+        fixture
+            .index
+            .connection()
+            .execute(
+                "INSERT INTO files (rel_path, name, ext, kind, size, mtime, ctime, content_state, content_error, indexed_at) \
+                 VALUES ('../outside-secret.txt', 'outside-secret.txt', 'txt', 'documents', 20, 0, 0, 'ok', NULL, 0)",
+                [],
+            )
+            .expect("insert bad row");
+        fixture
+            .index
+            .connection()
+            .execute(
+                "INSERT INTO files_fts (rowid, name, content, ocr_text) \
+                 SELECT id, name, 'outside secret token', '' FROM files WHERE rel_path = '../outside-secret.txt'",
+                [],
+            )
+            .expect("insert bad fts row");
+
+        let mut query = SearchQuery::new("outside secret");
+        query.mode = SearchMode::Content;
+        query.case_sensitive = true; // on-the-fly extraction of each row
+        let results = run(&fixture, query);
+        assert!(results
+            .hits
+            .iter()
+            .all(|hit| !hit.rel_path.contains("outside-secret")));
     }
 }
