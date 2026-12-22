@@ -55,6 +55,22 @@ struct OverviewDayRow {
     tone: int,
 }
 
+struct SearchRow {
+    name0: string,
+    name1: string,
+    name2: string,
+    name3: string,
+    name4: string,
+    path: string,
+    kind: string,
+    size: string,
+    snippet0: string,
+    snippet1: string,
+    snippet2: string,
+    snippet3: string,
+    snippet4: string,
+}
+
 component TabButton inherits Rectangle {
     in property <string> label;
     in property <bool> selected;
@@ -246,6 +262,50 @@ component TextField inherits Rectangle {
     }
 }
 
+component SearchField inherits Rectangle {
+    in property <string> placeholder;
+    in property <bool> active: true;
+    in-out property <string> text;
+    callback changed(string);
+    callback submitted();
+
+    height: 34px;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: root.active ? #D8DCE3 : #E5E7EB;
+    background: root.active ? #FFFFFF : #F3F4F6;
+
+    if root.text == "" : Text {
+        x: 10px;
+        y: 0;
+        width: parent.width - 20px;
+        height: parent.height;
+        text: root.placeholder;
+        color: #9AA3B2;
+        font-size: 13px;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    TextInput {
+        x: 8px;
+        y: 5px;
+        width: parent.width - 16px;
+        height: parent.height - 10px;
+        text <=> root.text;
+        color: root.active ? #1B1F27 : #9AA3B2;
+        font-size: 13px;
+        vertical-alignment: center;
+        enabled: root.active;
+        accepted => {
+            root.submitted();
+        }
+        edited => {
+            root.changed(root.text);
+        }
+    }
+}
+
 export component AppWindow inherits Window {
     title: root.t-app-title;
     width: 1200px;
@@ -306,6 +366,37 @@ export component AppWindow inherits Window {
     in property <string> t-overview-no-folders;
     in property <string> t-overview-empty;
     in property <string> t-overview-loading;
+
+    // Search tab i18n
+    in property <string> t-search-index;
+    in property <string> t-search-find;
+    in property <string> t-search-clear;
+    in property <string> t-search-placeholder;
+    in property <string> t-search-mode;
+    in property <string> t-search-mode-name;
+    in property <string> t-search-mode-content;
+    in property <string> t-search-mode-both;
+    in property <string> t-search-words;
+    in property <string> t-search-words-all;
+    in property <string> t-search-words-any;
+    in property <string> t-search-regex;
+    in property <string> t-search-case;
+    in property <string> t-search-type;
+    in property <string> t-search-extensions;
+    in property <string> t-search-extensions-placeholder;
+    in property <string> t-search-date;
+    in property <string> t-search-date-from-placeholder;
+    in property <string> t-search-date-to-placeholder;
+    in property <string> t-search-size;
+    in property <string> t-search-size-from-placeholder;
+    in property <string> t-search-size-to-placeholder;
+    in property <string> t-search-ocr;
+    in property <string> t-search-ocr-soon;
+    in property <string> t-search-slow-hint;
+    in property <string> t-search-no-folders;
+    in property <string> t-search-go-sort;
+    in property <string> t-search-col-name-path;
+    in property <string> t-search-col-snippet;
 
     // Settings tab i18n
     in property <string> t-settings-folders-title;
@@ -426,6 +517,45 @@ export component AppWindow inherits Window {
     in property <[OverviewDayRow]> overview-day-rows;
     in property <int> overview-selected-index: -1;
 
+    // Search state
+    in property <bool> search-has-folders: false;
+    in property <bool> search-input-enabled: false;
+    in property <bool> search-can-index: false;
+    in property <bool> search-index-primary: false;
+    in property <bool> search-can-run: false;
+    in property <bool> search-can-clear: false;
+    in property <bool> search-can-cancel: false;
+    in property <bool> search-busy: false;
+    in property <bool> search-slow-hint: false;
+    in property <bool> search-has-selected: false;
+    in property <bool> search-has-more: false;
+    in property <float> search-progress: 0.0;
+    in property <string> search-progress-text;
+    in property <string> search-index-status;
+    in property <string> search-error-text;
+    in property <string> search-result-text;
+    in property <int> search-result-kind: 0;
+    in property <string> search-results-title;
+    in property <string> search-note-text;
+    in property <string> search-empty-text;
+    in property <bool> search-empty-go-sort: false;
+    in-out property <string> search-query-text: "";
+    in property <[string]> search-type-items;
+    in property <int> search-type-index: 0;
+    in-out property <bool> search-type-open: false;
+    in property <string> search-type-text;
+    in property <int> search-mode-index: 2;
+    in property <int> search-match-index: 0;
+    in property <bool> search-regex: false;
+    in property <bool> search-case-sensitive: false;
+    in-out property <string> search-extensions-text: "";
+    in-out property <string> search-date-from-text: "";
+    in-out property <string> search-date-to-text: "";
+    in-out property <string> search-min-size-text: "";
+    in-out property <string> search-max-size-text: "";
+    in property <[SearchRow]> search-rows;
+    in property <int> search-selected-index: -1;
+
     // Settings state
     in property <int> settings-folder-count: 0;
     in property <int> settings-folder-index: 0;
@@ -512,6 +642,27 @@ export component AppWindow inherits Window {
     callback overview-reveal-selected();
     callback overview-copy-selected();
     callback overview-load-more();
+
+    callback search-index();
+    callback search-cancel();
+    callback search-run();
+    callback search-clear();
+    callback search-query-changed(string);
+    callback search-mode-selected(int);
+    callback search-match-selected(int);
+    callback search-regex-toggled();
+    callback search-case-toggled();
+    callback search-type-selected(int);
+    callback search-extensions-changed(string);
+    callback search-date-from-changed(string);
+    callback search-date-to-changed(string);
+    callback search-min-size-changed(string);
+    callback search-max-size-changed(string);
+    callback search-load-more();
+    callback search-row-clicked(int);
+    callback search-open-selected();
+    callback search-reveal-selected();
+    callback search-copy-selected();
 
     callback settings-folder-selected(int);
     callback settings-general-selected();
@@ -1740,77 +1891,766 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                // ================= Tab 3: Search (stub) =================
+                // ======================= Tab 3: Search =======================
                 if root.active-tab == 2 : Rectangle {
-                    width: 100%;
-                    height: 100%;
+                    width: parent.width;
+                    height: parent.height;
                     background: #F7F8FA;
 
                     VerticalLayout {
-                        padding: 24px;
-                        spacing: 12px;
-                        alignment: start;
+                        width: parent.width;
+                        height: parent.height;
+                        padding: 16px;
+                        spacing: 8px;
 
-                        Text {
-                            text: root.tab-headings[2];
-                            color: #1B1F27;
-                            font-size: 22px;
-                            font-weight: 600;
+                        // Toolbar: folder, index, cancel
+                        HorizontalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 8px;
+
+                            Text {
+                                text: root.t-sort-folder;
+                                color: #5D6675;
+                                font-size: 13px;
+                                width: 48px;
+                                vertical-alignment: center;
+                            }
+
+                            Rectangle {
+                                width: 280px;
+                                height: 32px;
+                                border-radius: 6px;
+                                border-width: 1px;
+                                border-color: #D8DCE3;
+                                background: (!root.search-busy && root.folders-enabled) ? #FFFFFF : #F3F4F6;
+
+                                Text {
+                                    x: 10px;
+                                    y: 0;
+                                    width: parent.width - 34px;
+                                    height: parent.height;
+                                    text: root.selected-folder-text == "" ? "—" : root.selected-folder-text;
+                                    color: (!root.search-busy && root.folders-enabled) ? #1B1F27 : #9AA3B2;
+                                    font-size: 13px;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+
+                                Text {
+                                    x: parent.width - 24px;
+                                    y: 0;
+                                    width: 18px;
+                                    height: parent.height;
+                                    text: "v";
+                                    color: #5D6675;
+                                    font-size: 13px;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+
+                                TouchArea {
+                                    enabled: !root.search-busy && root.folders-enabled;
+                                    mouse-cursor: pointer;
+                                    clicked => {
+                                        root.folders-open = !root.folders-open;
+                                    }
+                                }
+                            }
+
+                            SmallButton {
+                                label: root.t-search-index;
+                                width: 156px;
+                                primary: root.search-index-primary && root.search-can-index;
+                                active: root.search-can-index;
+                                clicked => {
+                                    root.search-index();
+                                }
+                            }
+
+                            SmallButton {
+                                label: root.t-sort-cancel;
+                                width: 84px;
+                                active: root.search-can-cancel;
+                                clicked => {
+                                    root.search-cancel();
+                                }
+                            }
                         }
 
-                        Text {
-                            text: root.tab-hints[2];
-                            color: #5D6675;
-                            font-size: 14px;
+                        // Saved folder list (custom dropdown)
+                        if root.folders-open && !root.search-busy && root.folders-enabled && root.folder-items.length > 0 : Rectangle {
+                            horizontal-stretch: 1;
+                            height: min(160px, 12px + root.folder-items.length * 30px);
+                            background: #FFFFFF;
+                            border-radius: 6px;
+                            border-width: 1px;
+                            border-color: #D8DCE3;
+
+                            ScrollView {
+                                width: 100%;
+                                height: 100%;
+
+                                VerticalLayout {
+                                    width: 100%;
+                                    padding: 4px;
+                                    spacing: 2px;
+                                    alignment: start;
+
+                                    for folder[i] in root.folder-items : Rectangle {
+                                        height: 28px;
+                                        border-radius: 4px;
+                                        background: root.selected-folder-index == i ? #EFF6FF : transparent;
+
+                                        Text {
+                                            x: 8px;
+                                            y: 0;
+                                            width: parent.width - 16px;
+                                            height: parent.height;
+                                            text: folder;
+                                            color: #1B1F27;
+                                            font-size: 13px;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+
+                                        TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => {
+                                                root.folder-selected(i);
+                                                root.folders-open = false;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Query row
+                        HorizontalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 8px;
+
+                            SearchField {
+                                horizontal-stretch: 1;
+                                placeholder: root.t-search-placeholder;
+                                active: root.search-input-enabled;
+                                text <=> root.search-query-text;
+                                changed(t) => {
+                                    root.search-query-changed(t);
+                                }
+                                submitted => {
+                                    root.search-run();
+                                }
+                            }
+
+                            SmallButton {
+                                label: root.t-search-find;
+                                width: 96px;
+                                primary: root.search-can-run;
+                                active: root.search-can-run;
+                                clicked => {
+                                    root.search-run();
+                                }
+                            }
+
+                            SmallButton {
+                                label: root.t-search-clear;
+                                width: 96px;
+                                active: root.search-can-clear;
+                                clicked => {
+                                    root.search-clear();
+                                }
+                            }
+                        }
+
+                        // Modes and query options
+                        HorizontalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 8px;
+
+                            Text {
+                                text: root.t-search-mode;
+                                color: #5D6675;
+                                font-size: 13px;
+                                vertical-alignment: center;
+                            }
+
+                            OptionButton {
+                                label: root.t-search-mode-name;
+                                width: 92px;
+                                selected: root.search-mode-index == 0;
+                                active: root.search-input-enabled;
+                                clicked => {
+                                    root.search-mode-selected(0);
+                                }
+                            }
+
+                            OptionButton {
+                                label: root.t-search-mode-content;
+                                width: 132px;
+                                selected: root.search-mode-index == 1;
+                                active: root.search-input-enabled;
+                                clicked => {
+                                    root.search-mode-selected(1);
+                                }
+                            }
+
+                            OptionButton {
+                                label: root.t-search-mode-both;
+                                width: 178px;
+                                selected: root.search-mode-index == 2;
+                                active: root.search-input-enabled;
+                                clicked => {
+                                    root.search-mode-selected(2);
+                                }
+                            }
+
+                            Rectangle { width: 8px; }
+
+                            Text {
+                                text: root.t-search-words;
+                                color: #5D6675;
+                                font-size: 13px;
+                                vertical-alignment: center;
+                            }
+
+                            OptionButton {
+                                label: root.t-search-words-all;
+                                width: 64px;
+                                selected: root.search-match-index == 0;
+                                active: root.search-input-enabled && !root.search-regex;
+                                clicked => {
+                                    root.search-match-selected(0);
+                                }
+                            }
+
+                            OptionButton {
+                                label: root.t-search-words-any;
+                                width: 64px;
+                                selected: root.search-match-index == 1;
+                                active: root.search-input-enabled && !root.search-regex;
+                                clicked => {
+                                    root.search-match-selected(1);
+                                }
+                            }
+
+                            Rectangle { horizontal-stretch: 1; }
+
+                            CheckRow {
+                                label: root.t-search-regex;
+                                width: 96px;
+                                checked: root.search-regex;
+                                active: root.search-input-enabled;
+                                toggled => {
+                                    root.search-regex-toggled();
+                                }
+                            }
+
+                            CheckRow {
+                                label: root.t-search-case;
+                                width: 190px;
+                                checked: root.search-case-sensitive;
+                                active: root.search-input-enabled;
+                                toggled => {
+                                    root.search-case-toggled();
+                                }
+                            }
+                        }
+
+                        // Filters: type, extensions, dates, size
+                        HorizontalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 8px;
+
+                            Text {
+                                text: root.t-search-type;
+                                color: #5D6675;
+                                font-size: 13px;
+                                vertical-alignment: center;
+                            }
+
+                            Rectangle {
+                                width: 180px;
+                                height: 32px;
+                                border-radius: 6px;
+                                border-width: 1px;
+                                border-color: #D8DCE3;
+                                background: root.search-input-enabled ? #FFFFFF : #F3F4F6;
+
+                                Text {
+                                    x: 10px;
+                                    y: 0;
+                                    width: parent.width - 34px;
+                                    height: parent.height;
+                                    text: root.search-type-text == "" ? "—" : root.search-type-text;
+                                    color: root.search-input-enabled ? #1B1F27 : #9AA3B2;
+                                    font-size: 13px;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+
+                                Text {
+                                    x: parent.width - 24px;
+                                    y: 0;
+                                    width: 18px;
+                                    height: parent.height;
+                                    text: "v";
+                                    color: #5D6675;
+                                    font-size: 13px;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+
+                                TouchArea {
+                                    enabled: root.search-input-enabled;
+                                    mouse-cursor: pointer;
+                                    clicked => {
+                                        root.search-type-open = !root.search-type-open;
+                                    }
+                                }
+                            }
+
+                            Text {
+                                text: root.t-search-extensions;
+                                color: #5D6675;
+                                font-size: 13px;
+                                vertical-alignment: center;
+                            }
+
+                            TextField {
+                                width: 132px;
+                                placeholder: root.t-search-extensions-placeholder;
+                                active: root.search-input-enabled;
+                                text <=> root.search-extensions-text;
+                                edited(t) => {
+                                    root.search-extensions-changed(t);
+                                }
+                            }
+
+                            Text {
+                                text: root.t-search-date;
+                                color: #5D6675;
+                                font-size: 13px;
+                                vertical-alignment: center;
+                            }
+
+                            TextField {
+                                width: 106px;
+                                placeholder: root.t-search-date-from-placeholder;
+                                active: root.search-input-enabled;
+                                text <=> root.search-date-from-text;
+                                edited(t) => {
+                                    root.search-date-from-changed(t);
+                                }
+                            }
+
+                            Text {
+                                text: "–";
+                                color: #5D6675;
+                                font-size: 13px;
+                                vertical-alignment: center;
+                            }
+
+                            TextField {
+                                width: 106px;
+                                placeholder: root.t-search-date-to-placeholder;
+                                active: root.search-input-enabled;
+                                text <=> root.search-date-to-text;
+                                edited(t) => {
+                                    root.search-date-to-changed(t);
+                                }
+                            }
+
+                            Text {
+                                text: root.t-search-size;
+                                color: #5D6675;
+                                font-size: 13px;
+                                vertical-alignment: center;
+                            }
+
+                            TextField {
+                                width: 62px;
+                                placeholder: root.t-search-size-from-placeholder;
+                                active: root.search-input-enabled;
+                                text <=> root.search-min-size-text;
+                                edited(t) => {
+                                    root.search-min-size-changed(t);
+                                }
+                            }
+
+                            Text {
+                                text: "–";
+                                color: #5D6675;
+                                font-size: 13px;
+                                vertical-alignment: center;
+                            }
+
+                            TextField {
+                                width: 62px;
+                                placeholder: root.t-search-size-to-placeholder;
+                                active: root.search-input-enabled;
+                                text <=> root.search-max-size-text;
+                                edited(t) => {
+                                    root.search-max-size-changed(t);
+                                }
+                            }
+                        }
+
+                        // Type filter dropdown
+                        if root.search-type-open && root.search-input-enabled && root.search-type-items.length > 0 : Rectangle {
+                            horizontal-stretch: 1;
+                            height: min(190px, 12px + root.search-type-items.length * 28px);
+                            background: #FFFFFF;
+                            border-radius: 6px;
+                            border-width: 1px;
+                            border-color: #D8DCE3;
+
+                            ScrollView {
+                                width: 100%;
+                                height: 100%;
+
+                                VerticalLayout {
+                                    width: 100%;
+                                    padding: 4px;
+                                    spacing: 2px;
+                                    alignment: start;
+
+                                    for item[i] in root.search-type-items : Rectangle {
+                                        height: 26px;
+                                        border-radius: 4px;
+                                        background: root.search-type-index == i ? #EFF6FF : transparent;
+
+                                        Text {
+                                            x: 8px;
+                                            y: 0;
+                                            width: parent.width - 16px;
+                                            height: parent.height;
+                                            text: item;
+                                            color: #1B1F27;
+                                            font-size: 13px;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+
+                                        TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => {
+                                                root.search-type-open = false;
+                                                root.search-type-selected(i);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // OCR placeholder + slow search hint
+                        HorizontalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 10px;
+
+                            CheckRow {
+                                label: root.t-search-ocr;
+                                width: 170px;
+                                checked: false;
+                                active: false;
+                            }
+
+                            Text {
+                                text: root.t-search-ocr-soon;
+                                color: #9AA3B2;
+                                font-size: 12px;
+                                horizontal-stretch: 1;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                        }
+
+                        if root.search-slow-hint : Text {
+                            text: root.t-search-slow-hint;
+                            color: #B45309;
+                            font-size: 12px;
                             wrap: word-wrap;
                         }
 
-                        Text {
-                            text: root.t-only-move;
-                            color: #15803D;
-                            font-size: 13px;
+                        // Index status + progress
+                        if root.search-index-status != "" : Text {
+                            text: root.search-index-status;
+                            color: #5D6675;
+                            font-size: 12px;
+                            overflow: elide;
                         }
 
+                        if root.search-busy : Rectangle {
+                            height: 6px;
+                            border-radius: 3px;
+                            background: #E5E7EB;
+
+                            Rectangle {
+                                width: parent.width * root.search-progress;
+                                border-radius: 3px;
+                                background: #2563EB;
+                            }
+                        }
+
+                        if root.search-progress-text != "" : Text {
+                            text: root.search-progress-text;
+                            color: #5D6675;
+                            font-size: 12px;
+                            overflow: elide;
+                        }
+
+                        if root.search-error-text != "" : Text {
+                            text: root.search-error-text;
+                            color: #B91C1C;
+                            font-size: 13px;
+                            font-weight: 600;
+                            wrap: word-wrap;
+                        }
+
+                        if root.search-result-text != "" : Text {
+                            text: root.search-result-text;
+                            color: root.search-result-kind == 3 ? #B91C1C : (root.search-result-kind == 2 ? #B45309 : #15803D);
+                            font-size: 13px;
+                            font-weight: 600;
+                            wrap: word-wrap;
+                        }
+
+                        // Results card
                         Rectangle {
-                            horizontal-stretch: 1;
-                            height: 96px;
+                            vertical-stretch: 1;
                             background: #FFFFFF;
                             border-radius: 6px;
                             border-width: 1px;
                             border-color: #D8DCE3;
 
                             VerticalLayout {
-                                padding: 12px;
-                                spacing: 4px;
-                                alignment: center;
+                                width: parent.width;
+                                height: parent.height;
+                                padding: 10px;
+                                spacing: 8px;
 
-                                Text {
-                                    text: "2026/12/21/Фото/...";
-                                    color: #1B1F27;
-                                    font-size: 14px;
-                                    font-family: "Consolas";
+                                HorizontalLayout {
+                                    spacing: 8px;
+
+                                    Text {
+                                        text: root.search-results-title;
+                                        color: #1B1F27;
+                                        font-size: 15px;
+                                        font-weight: 600;
+                                        horizontal-stretch: 1;
+                                        vertical-alignment: center;
+                                    }
+
+                                    SmallButton {
+                                        label: root.t-overview-open;
+                                        width: 92px;
+                                        active: root.search-has-selected;
+                                        clicked => {
+                                            root.search-open-selected();
+                                        }
+                                    }
+
+                                    SmallButton {
+                                        label: root.t-overview-reveal;
+                                        width: 148px;
+                                        active: root.search-has-selected;
+                                        clicked => {
+                                            root.search-reveal-selected();
+                                        }
+                                    }
+
+                                    SmallButton {
+                                        label: root.t-overview-copy;
+                                        width: 148px;
+                                        active: root.search-has-selected;
+                                        clicked => {
+                                            root.search-copy-selected();
+                                        }
+                                    }
                                 }
 
-                                Text {
-                                    text: "2026/12/21/Текстовые документы/...";
-                                    color: #1B1F27;
-                                    font-size: 14px;
-                                    font-family: "Consolas";
+                                Rectangle {
+                                    vertical-stretch: 1;
+                                    background: #FFFFFF;
+                                    border-radius: 4px;
+                                    border-width: 1px;
+                                    border-color: #E5E7EB;
+
+                                    if root.search-rows.length == 0 : VerticalLayout {
+                                        width: 100%;
+                                        height: 100%;
+                                        alignment: center;
+                                        padding: 20px;
+                                        spacing: 12px;
+
+                                        Text {
+                                            text: root.search-empty-text;
+                                            color: #5D6675;
+                                            font-size: 14px;
+                                            wrap: word-wrap;
+                                            horizontal-alignment: center;
+                                        }
+
+                                        if root.search-empty-go-sort : HorizontalLayout {
+                                            alignment: center;
+
+                                            SmallButton {
+                                                label: root.t-search-go-sort;
+                                                width: 196px;
+                                                primary: true;
+                                                clicked => {
+                                                    root.tab-selected(0);
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    if root.search-rows.length > 0 : ScrollView {
+                                        width: 100%;
+                                        height: 100%;
+
+                                        VerticalLayout {
+                                            width: 1124px;
+                                            spacing: 0;
+                                            alignment: start;
+
+                                            Rectangle {
+                                                width: 100%;
+                                                height: 28px;
+                                                background: #EEF1F5;
+
+                                                HorizontalLayout {
+                                                    width: 100%;
+                                                    padding-left: 8px;
+                                                    padding-right: 8px;
+                                                    spacing: 6px;
+                                                    alignment: center;
+
+                                                    Text { text: root.t-search-col-name-path; width: 360px; horizontal-alignment: left; color: #5D6675; font-size: 12px; font-weight: 600; overflow: elide; }
+                                                    Text { text: root.t-overview-col-type; width: 150px; horizontal-alignment: left; color: #5D6675; font-size: 12px; font-weight: 600; overflow: elide; }
+                                                    Text { text: root.t-overview-col-size; width: 80px; color: #5D6675; font-size: 12px; font-weight: 600; horizontal-alignment: right; overflow: elide; }
+                                                    Text { text: root.t-search-col-snippet; width: 500px; horizontal-alignment: left; color: #5D6675; font-size: 12px; font-weight: 600; overflow: elide; }
+                                                }
+                                            }
+
+                                            for row[idx] in root.search-rows : Rectangle {
+                                                width: 100%;
+                                                height: 46px;
+                                                background: root.search-selected-index == idx ? #EFF6FF : (Math.mod(idx, 2) == 0 ? #FFFFFF : #FAFBFC);
+
+                                                HorizontalLayout {
+                                                    width: 100%;
+                                                    padding-left: 8px;
+                                                    padding-right: 8px;
+                                                    spacing: 6px;
+                                                    alignment: center;
+
+                                                    // Name (highlighted segments) + relative path
+                                                    Rectangle {
+                                                        width: 360px;
+                                                        height: 40px;
+                                                        clip: true;
+
+                                                        VerticalLayout {
+                                                            width: 100%;
+                                                            height: 100%;
+                                                            spacing: 1px;
+                                                            alignment: center;
+
+                                                            HorizontalLayout {
+                                                                width: 100%;
+                                                                height: 19px;
+                                                                spacing: 0;
+                                                                alignment: start;
+
+                                                                Text { text: row.name0; color: root.search-selected-index == idx ? #1D4ED8 : #1B1F27; font-weight: root.search-selected-index == idx ? 600 : 400; font-size: 13px; }
+                                                                Text { text: row.name1; color: #1D4ED8; font-weight: 700; font-size: 13px; }
+                                                                Text { text: row.name2; color: root.search-selected-index == idx ? #1D4ED8 : #1B1F27; font-weight: root.search-selected-index == idx ? 600 : 400; font-size: 13px; }
+                                                                Text { text: row.name3; color: #1D4ED8; font-weight: 700; font-size: 13px; }
+                                                                Text { text: row.name4; color: root.search-selected-index == idx ? #1D4ED8 : #1B1F27; font-weight: root.search-selected-index == idx ? 600 : 400; font-size: 13px; }
+                                                            }
+
+                                                            Text {
+                                                                text: row.path;
+                                                                color: #9AA3B2;
+                                                                font-size: 11px;
+                                                                overflow: elide;
+                                                            }
+                                                        }
+                                                    }
+
+                                                    Text {
+                                                        text: row.kind;
+                                                        width: 150px;
+                                                        horizontal-alignment: left;
+                                                        color: #5D6675;
+                                                        font-size: 12px;
+                                                        overflow: elide;
+                                                    }
+
+                                                    Text {
+                                                        text: row.size;
+                                                        width: 80px;
+                                                        color: #5D6675;
+                                                        font-size: 12px;
+                                                        horizontal-alignment: right;
+                                                        overflow: elide;
+                                                    }
+
+                                                    // Snippet with highlighted segments
+                                                    Rectangle {
+                                                        width: 500px;
+                                                        height: 40px;
+                                                        clip: true;
+
+                                                        HorizontalLayout {
+                                                            width: 100%;
+                                                            height: 100%;
+                                                            spacing: 0;
+                                                            alignment: start;
+
+                                                            Text { text: row.snippet0; color: #5D6675; font-size: 12px; vertical-alignment: center; }
+                                                            Text { text: row.snippet1; color: #1D4ED8; font-weight: 700; font-size: 12px; vertical-alignment: center; }
+                                                            Text { text: row.snippet2; color: #5D6675; font-size: 12px; vertical-alignment: center; }
+                                                            Text { text: row.snippet3; color: #1D4ED8; font-weight: 700; font-size: 12px; vertical-alignment: center; }
+                                                            Text { text: row.snippet4; color: #5D6675; font-size: 12px; vertical-alignment: center; }
+                                                        }
+                                                    }
+                                                }
+
+                                                TouchArea {
+                                                    mouse-cursor: pointer;
+                                                    clicked => {
+                                                        root.search-row-clicked(idx);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
 
-                                Text {
-                                    text: "2026/12/21/Папки/...";
-                                    color: #1B1F27;
-                                    font-size: 14px;
-                                    font-family: "Consolas";
+                                // Paging footer
+                                HorizontalLayout {
+                                    spacing: 8px;
+
+                                    Text {
+                                        text: root.search-note-text;
+                                        color: #9AA3B2;
+                                        font-size: 12px;
+                                        horizontal-stretch: 1;
+                                        vertical-alignment: center;
+                                    }
+
+                                    if root.search-has-more : SmallButton {
+                                        label: root.t-overview-load-more;
+                                        width: 128px;
+                                        clicked => {
+                                            root.search-load-more();
+                                        }
+                                    }
                                 }
                             }
-                        }
-
-                        Text {
-                            text: root.t-stub-note;
-                            color: #9AA3B2;
-                            font-size: 12px;
                         }
                     }
                 }

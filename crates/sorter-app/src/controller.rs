@@ -23,6 +23,12 @@ use sorter_core::plan::{
     build_plan, ConflictChoice, PlanSkipReason, PlanSummary, Resolution, SortPlan,
 };
 use sorter_core::scan::{EntryKind, SkipReason};
+use sorter_core::search::index::{
+    IndexOptions, IndexProgress, IndexReport, IndexStats, SearchIndex,
+};
+use sorter_core::search::query::{
+    MatchMode, SearchHit, SearchMode, SearchProgress, SearchQuery, SearchResults,
+};
 use sorter_core::undo::{program_files_operations, undo_block_reason, undo_operation};
 
 use crate::folder_picker::{pick_folder, PickFolderOutcome};
@@ -32,18 +38,25 @@ use crate::journal_view::{
     operation_counts_text, operation_title, operation_tone, reason_label, undo_block_label,
 };
 use crate::overview_view::{chip_label, chip_width, format_modified, is_double_click, tree_label};
+use crate::search_view::{
+    format_index_report, format_index_status, hit_segments, parse_date, parse_extensions,
+    parse_size_kb, type_filter_at, type_filter_labels,
+};
 use crate::settings_form::{
     folder_has_other_language_folders, format_globs, parse_globs, parse_number,
 };
 use crate::shell::{open_path, reveal_in_folder};
 use crate::{
     AppWindow, FilterGroupChip, JournalItemRow, JournalRow, OverviewChip, OverviewDayRow,
-    OverviewTreeRow, PlanRow,
+    OverviewTreeRow, PlanRow, SearchRow,
 };
 
 const MAX_PLAN_ROWS: usize = 300;
 const MAX_JOURNAL_ROWS: usize = 500;
 const OVERVIEW_PAGE: usize = 300;
+/// Search results requested from the core per page and rendered per UI page.
+const SEARCH_FETCH_STEP: usize = 500;
+const SEARCH_UI_PAGE: usize = 300;
 /// Two clicks on the same overview row within this interval open the item.
 const OVERVIEW_DOUBLE_CLICK: Duration = Duration::from_millis(500);
 const SETTINGS_SAVE_DELAY: Duration = Duration::from_millis(400);
@@ -55,6 +68,16 @@ enum JobKind {
     Undo,
 }
 
+enum SearchOutcome {
+    Done {
+        results: SearchResults,
+        stats: IndexStats,
+    },
+    IndexEmpty {
+        stats: IndexStats,
+    },
+}
+
 enum WorkerEvent {
     PlanDone(Result<SortPlan, CoreError>),
     Progress(ExecProgress),
@@ -63,6 +86,28 @@ enum WorkerEvent {
     OverviewDone {
         folder_key: String,
         result: Result<OverviewTree, CoreError>,
+    },
+    SearchStatsDone {
+        folder_key: String,
+        result: Result<IndexStats, CoreError>,
+    },
+    SearchIndexProgress {
+        folder_key: String,
+        progress: IndexProgress,
+    },
+    SearchIndexDone {
+        folder_key: String,
+        result: Result<(IndexReport, IndexStats), CoreError>,
+    },
+    SearchProgress {
+        request_id: u64,
+        folder_key: String,
+        progress: SearchProgress,
+    },
+    SearchDone {
+        request_id: u64,
+        folder_key: String,
+        result: Result<SearchOutcome, CoreError>,
     },
 }
 
@@ -77,6 +122,15 @@ struct SettingsErrors {
 enum ConfirmAction {
     Undo { op_id: String },
     RemoveFolder { path: PathBuf },
+}
+
+#[derive(Clone, Copy)]
+enum SearchFilterField {
+    Extensions,
+    DateFrom,
+    DateTo,
+    MinSize,
+    MaxSize,
 }
 
 struct AppState {
@@ -131,6 +185,41 @@ struct AppState {
     overview_last_click: Option<(PathBuf, Instant)>,
     overview_result: Option<(String, i32)>,
     overview_clipboard: Option<arboard::Clipboard>,
+    // Search tab (indexing and searching run independently from the Sort job)
+    search_query: String,
+    search_mode: SearchMode,
+    search_match_mode: MatchMode,
+    search_regex: bool,
+    search_case_sensitive: bool,
+    search_type_index: usize,
+    search_extensions_text: String,
+    search_date_from_text: String,
+    search_date_to_text: String,
+    search_min_size_text: String,
+    search_max_size_text: String,
+    search_stats: Option<IndexStats>,
+    search_stats_key: Option<String>,
+    search_stats_loading: bool,
+    search_stats_request_key: Option<String>,
+    search_indexing: bool,
+    search_index_key: Option<String>,
+    search_index_cancel: Option<Arc<AtomicBool>>,
+    search_index_progress: Option<IndexProgress>,
+    search_running: bool,
+    search_request_id: u64,
+    search_request_key: Option<String>,
+    search_cancel: Option<Arc<AtomicBool>>,
+    search_progress: Option<SearchProgress>,
+    search_results: Option<SearchResults>,
+    search_last_query: Option<SearchQuery>,
+    search_has_run: bool,
+    search_display_limit: usize,
+    search_selected: Option<PathBuf>,
+    search_last_click: Option<(PathBuf, Instant)>,
+    search_error: Option<String>,
+    search_form_error: Option<String>,
+    search_result: Option<(String, i32)>,
+    search_clipboard: Option<arboard::Clipboard>,
 }
 
 pub struct Controller {
@@ -252,6 +341,40 @@ impl Controller {
             overview_last_click: None,
             overview_result: None,
             overview_clipboard: None,
+            search_query: String::new(),
+            search_mode: SearchMode::Both,
+            search_match_mode: MatchMode::All,
+            search_regex: false,
+            search_case_sensitive: false,
+            search_type_index: 0,
+            search_extensions_text: String::new(),
+            search_date_from_text: String::new(),
+            search_date_to_text: String::new(),
+            search_min_size_text: String::new(),
+            search_max_size_text: String::new(),
+            search_stats: None,
+            search_stats_key: None,
+            search_stats_loading: false,
+            search_stats_request_key: None,
+            search_indexing: false,
+            search_index_key: None,
+            search_index_cancel: None,
+            search_index_progress: None,
+            search_running: false,
+            search_request_id: 0,
+            search_request_key: None,
+            search_cancel: None,
+            search_progress: None,
+            search_results: None,
+            search_last_query: None,
+            search_has_run: false,
+            search_display_limit: SEARCH_UI_PAGE,
+            search_selected: None,
+            search_last_click: None,
+            search_error: None,
+            search_form_error: None,
+            search_result: None,
+            search_clipboard: None,
         };
         reload_journal(&mut state);
         update_lang_mismatch(&mut state);
@@ -456,6 +579,167 @@ impl Controller {
             }
         });
 
+        // Search tab
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        app.on_search_index(move || {
+            if let Some(app) = weak.upgrade() {
+                ctrl.search_index(&app);
+            }
+        });
+
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        app.on_search_cancel(move || {
+            if let Some(app) = weak.upgrade() {
+                ctrl.search_cancel(&app);
+            }
+        });
+
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        app.on_search_run(move || {
+            if let Some(app) = weak.upgrade() {
+                ctrl.search_run(&app);
+            }
+        });
+
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        app.on_search_clear(move || {
+            if let Some(app) = weak.upgrade() {
+                ctrl.search_clear(&app);
+            }
+        });
+
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        app.on_search_query_changed(move |text| {
+            if let Some(app) = weak.upgrade() {
+                ctrl.search_query_changed(&app, text.as_str());
+            }
+        });
+
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        app.on_search_mode_selected(move |index| {
+            if let Some(app) = weak.upgrade() {
+                ctrl.search_mode_selected(&app, index);
+            }
+        });
+
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        app.on_search_match_selected(move |index| {
+            if let Some(app) = weak.upgrade() {
+                ctrl.search_match_selected(&app, index);
+            }
+        });
+
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        app.on_search_regex_toggled(move || {
+            if let Some(app) = weak.upgrade() {
+                ctrl.search_regex_toggled(&app);
+            }
+        });
+
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        app.on_search_case_toggled(move || {
+            if let Some(app) = weak.upgrade() {
+                ctrl.search_case_toggled(&app);
+            }
+        });
+
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        app.on_search_type_selected(move |index| {
+            if let Some(app) = weak.upgrade() {
+                ctrl.search_type_selected(&app, index);
+            }
+        });
+
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        app.on_search_extensions_changed(move |text| {
+            if let Some(app) = weak.upgrade() {
+                ctrl.search_filter_text_changed(&app, SearchFilterField::Extensions, text.as_str());
+            }
+        });
+
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        app.on_search_date_from_changed(move |text| {
+            if let Some(app) = weak.upgrade() {
+                ctrl.search_filter_text_changed(&app, SearchFilterField::DateFrom, text.as_str());
+            }
+        });
+
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        app.on_search_date_to_changed(move |text| {
+            if let Some(app) = weak.upgrade() {
+                ctrl.search_filter_text_changed(&app, SearchFilterField::DateTo, text.as_str());
+            }
+        });
+
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        app.on_search_min_size_changed(move |text| {
+            if let Some(app) = weak.upgrade() {
+                ctrl.search_filter_text_changed(&app, SearchFilterField::MinSize, text.as_str());
+            }
+        });
+
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        app.on_search_max_size_changed(move |text| {
+            if let Some(app) = weak.upgrade() {
+                ctrl.search_filter_text_changed(&app, SearchFilterField::MaxSize, text.as_str());
+            }
+        });
+
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        app.on_search_load_more(move || {
+            if let Some(app) = weak.upgrade() {
+                ctrl.search_load_more(&app);
+            }
+        });
+
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        app.on_search_row_clicked(move |index| {
+            if let Some(app) = weak.upgrade() {
+                ctrl.search_row_clicked(&app, index);
+            }
+        });
+
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        app.on_search_open_selected(move || {
+            if let Some(app) = weak.upgrade() {
+                ctrl.search_open_selected(&app);
+            }
+        });
+
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        app.on_search_reveal_selected(move || {
+            if let Some(app) = weak.upgrade() {
+                ctrl.search_reveal_selected(&app);
+            }
+        });
+
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        app.on_search_copy_selected(move || {
+            if let Some(app) = weak.upgrade() {
+                ctrl.search_copy_selected(&app);
+            }
+        });
+
         // Settings tab
         let weak = app.as_weak();
         let ctrl = Rc::clone(self);
@@ -640,7 +924,7 @@ impl Controller {
     }
 
     fn switch_tab(&self, app: &AppWindow, index: i32) {
-        let overview_spawned = {
+        let worker_spawned = {
             let mut state = self.state.borrow_mut();
             flush_settings_save(&mut state);
             app.set_active_tab(index);
@@ -648,14 +932,20 @@ impl Controller {
             if index == 4 {
                 reload_journal(&mut state);
             }
-            if index == 1 {
+            let overview_spawned = if index == 1 {
                 spawn_overview_refresh(&mut state, false)
             } else {
                 false
-            }
+            };
+            let search_spawned = if index == 2 {
+                spawn_search_stats(&mut state, false)
+            } else {
+                false
+            };
+            overview_spawned || search_spawned
         };
         self.refresh(app);
-        if overview_spawned {
+        if worker_spawned {
             self.start_timer(app);
         }
     }
@@ -716,16 +1006,17 @@ impl Controller {
                 state.config.ui.last_folder = Some(path);
                 persist(&mut state);
                 reset_overview_state(&mut state);
+                reset_search_state(&mut state);
             }
             state.settings_errors = SettingsErrors::default();
             state.settings_saved_note = false;
             state.settings_save_error = None;
             state.journal_result = None;
             update_lang_mismatch(&mut state);
-            if app.get_active_tab() == 1 {
-                spawn_overview_refresh(&mut state, false)
-            } else {
-                false
+            match app.get_active_tab() {
+                1 => spawn_overview_refresh(&mut state, false),
+                2 => spawn_search_stats(&mut state, false),
+                _ => false,
             }
         };
         sync_settings_text(app, &self.state.borrow());
@@ -780,12 +1071,13 @@ impl Controller {
                     persist(&mut state);
                     app.set_new_folder_path(SharedString::default());
                     reset_overview_state(&mut state);
+                    reset_search_state(&mut state);
                 }
             }
-            if app.get_active_tab() == 1 {
-                spawn_overview_refresh(&mut state, false)
-            } else {
-                false
+            match app.get_active_tab() {
+                1 => spawn_overview_refresh(&mut state, false),
+                2 => spawn_search_stats(&mut state, false),
+                _ => false,
             }
         };
         sync_settings_text(app, &self.state.borrow());
@@ -1225,6 +1517,351 @@ impl Controller {
         self.refresh(app);
     }
 
+    // ----- Search tab ---------------------------------------------------
+
+    fn search_index(&self, app: &AppWindow) {
+        let spawned = {
+            let mut state = self.state.borrow_mut();
+            flush_settings_save(&mut state);
+            spawn_search_index(&mut state)
+        };
+        if spawned {
+            self.start_timer(app);
+        }
+        self.refresh(app);
+    }
+
+    fn search_cancel(&self, app: &AppWindow) {
+        {
+            let state = self.state.borrow();
+            if let Some(flag) = &state.search_index_cancel {
+                flag.store(true, Ordering::Relaxed);
+            }
+            if let Some(flag) = &state.search_cancel {
+                flag.store(true, Ordering::Relaxed);
+            }
+        }
+        self.refresh(app);
+    }
+
+    fn search_run(&self, app: &AppWindow) {
+        let spawned = {
+            let mut state = self.state.borrow_mut();
+            spawn_search_from_form(&mut state)
+        };
+        if spawned {
+            self.start_timer(app);
+        }
+        self.refresh(app);
+    }
+
+    fn search_clear(&self, app: &AppWindow) {
+        {
+            let mut state = self.state.borrow_mut();
+            if state.search_indexing || state.search_running {
+                return;
+            }
+            state.search_query.clear();
+            state.search_type_index = 0;
+            state.search_extensions_text.clear();
+            state.search_date_from_text.clear();
+            state.search_date_to_text.clear();
+            state.search_min_size_text.clear();
+            state.search_max_size_text.clear();
+            state.search_results = None;
+            state.search_last_query = None;
+            state.search_has_run = false;
+            state.search_display_limit = SEARCH_UI_PAGE;
+            state.search_selected = None;
+            state.search_last_click = None;
+            state.search_error = None;
+            state.search_form_error = None;
+            state.search_result = None;
+        }
+        app.set_search_query_text(SharedString::default());
+        app.set_search_extensions_text(SharedString::default());
+        app.set_search_date_from_text(SharedString::default());
+        app.set_search_date_to_text(SharedString::default());
+        app.set_search_min_size_text(SharedString::default());
+        app.set_search_max_size_text(SharedString::default());
+        app.set_search_type_open(false);
+        self.refresh(app);
+    }
+
+    fn search_query_changed(&self, app: &AppWindow, text: &str) {
+        {
+            let mut state = self.state.borrow_mut();
+            if state.search_indexing || state.search_running {
+                return;
+            }
+            if state.search_query == text {
+                return;
+            }
+            state.search_query = text.to_owned();
+            state.search_form_error = None;
+            state.search_results = None;
+            state.search_last_query = None;
+            state.search_has_run = false;
+            state.search_display_limit = SEARCH_UI_PAGE;
+            state.search_selected = None;
+            state.search_last_click = None;
+            state.search_result = None;
+        }
+        self.refresh(app);
+    }
+
+    fn search_filter_text_changed(&self, app: &AppWindow, field: SearchFilterField, text: &str) {
+        {
+            let mut state = self.state.borrow_mut();
+            if state.search_indexing || state.search_running {
+                return;
+            }
+            let target = match field {
+                SearchFilterField::Extensions => &mut state.search_extensions_text,
+                SearchFilterField::DateFrom => &mut state.search_date_from_text,
+                SearchFilterField::DateTo => &mut state.search_date_to_text,
+                SearchFilterField::MinSize => &mut state.search_min_size_text,
+                SearchFilterField::MaxSize => &mut state.search_max_size_text,
+            };
+            if target == text {
+                return;
+            }
+            *target = text.to_owned();
+            state.search_form_error = None;
+        }
+        self.refresh(app);
+    }
+
+    fn search_mode_selected(&self, app: &AppWindow, index: i32) {
+        let spawned = {
+            let mut state = self.state.borrow_mut();
+            if state.search_indexing || state.search_running {
+                return;
+            }
+            let mode = match index {
+                0 => SearchMode::Name,
+                1 => SearchMode::Content,
+                _ => SearchMode::Both,
+            };
+            if state.search_mode == mode {
+                return;
+            }
+            state.search_mode = mode;
+            state.search_form_error = None;
+            rerun_search_if_active(&mut state)
+        };
+        if spawned {
+            self.start_timer(app);
+        }
+        self.refresh(app);
+    }
+
+    fn search_match_selected(&self, app: &AppWindow, index: i32) {
+        let spawned = {
+            let mut state = self.state.borrow_mut();
+            if state.search_indexing || state.search_running {
+                return;
+            }
+            let mode = if index == 1 {
+                MatchMode::Any
+            } else {
+                MatchMode::All
+            };
+            if state.search_match_mode == mode {
+                return;
+            }
+            state.search_match_mode = mode;
+            state.search_form_error = None;
+            rerun_search_if_active(&mut state)
+        };
+        if spawned {
+            self.start_timer(app);
+        }
+        self.refresh(app);
+    }
+
+    fn search_regex_toggled(&self, app: &AppWindow) {
+        let spawned = {
+            let mut state = self.state.borrow_mut();
+            if state.search_indexing || state.search_running {
+                return;
+            }
+            state.search_regex = !state.search_regex;
+            state.search_form_error = None;
+            rerun_search_if_active(&mut state)
+        };
+        if spawned {
+            self.start_timer(app);
+        }
+        self.refresh(app);
+    }
+
+    fn search_case_toggled(&self, app: &AppWindow) {
+        let spawned = {
+            let mut state = self.state.borrow_mut();
+            if state.search_indexing || state.search_running {
+                return;
+            }
+            state.search_case_sensitive = !state.search_case_sensitive;
+            state.search_form_error = None;
+            rerun_search_if_active(&mut state)
+        };
+        if spawned {
+            self.start_timer(app);
+        }
+        self.refresh(app);
+    }
+
+    fn search_type_selected(&self, app: &AppWindow, index: i32) {
+        let spawned = {
+            let mut state = self.state.borrow_mut();
+            if state.search_indexing || state.search_running {
+                return;
+            }
+            let next = index.max(0) as usize;
+            if state.search_type_index == next {
+                return;
+            }
+            state.search_type_index = next;
+            state.search_form_error = None;
+            rerun_search_if_active(&mut state)
+        };
+        if spawned {
+            self.start_timer(app);
+        }
+        self.refresh(app);
+    }
+
+    fn search_load_more(&self, app: &AppWindow) {
+        let spawned = {
+            let mut state = self.state.borrow_mut();
+            if state.search_indexing || state.search_running || state.search_stats_loading {
+                return;
+            }
+            let Some(results) = state.search_results.as_ref() else {
+                return;
+            };
+            let hits_len = results.hits.len();
+            let total = results.total_matches;
+            let displayed = hits_len.min(state.search_display_limit);
+            if displayed < hits_len {
+                state.search_display_limit = (displayed + SEARCH_UI_PAGE).min(hits_len);
+                state.search_last_click = None;
+                false
+            } else if hits_len < total {
+                let Some(mut query) = state.search_last_query.clone() else {
+                    return;
+                };
+                let Some(path) = state.selected.clone() else {
+                    return;
+                };
+                query.limit = query
+                    .limit
+                    .max(SEARCH_FETCH_STEP)
+                    .saturating_add(SEARCH_FETCH_STEP);
+                state.search_display_limit = displayed.saturating_add(SEARCH_UI_PAGE);
+                state.search_last_click = None;
+                begin_search(&mut state, path, query, true)
+            } else {
+                false
+            }
+        };
+        if spawned {
+            self.start_timer(app);
+        }
+        self.refresh(app);
+    }
+
+    fn search_row_clicked(&self, app: &AppWindow, index: i32) {
+        let open_entry = {
+            let mut state = self.state.borrow_mut();
+            let Some(hit) = search_hit_at(&state, index) else {
+                return;
+            };
+            let now = Instant::now();
+            let is_double = is_double_click(
+                state.search_last_click.as_ref(),
+                &hit.path,
+                now,
+                OVERVIEW_DOUBLE_CLICK,
+            );
+            state.search_selected = Some(hit.path.clone());
+            state.search_result = None;
+            if is_double {
+                state.search_last_click = None;
+                Some(hit)
+            } else {
+                state.search_last_click = Some((hit.path.clone(), now));
+                None
+            }
+        };
+        if let Some(hit) = open_entry {
+            let outcome = open_path(&hit.path);
+            self.set_search_outcome(app, outcome, "search_open_failed");
+        } else {
+            self.refresh(app);
+        }
+    }
+
+    fn search_open_selected(&self, app: &AppWindow) {
+        let hit = {
+            let state = self.state.borrow();
+            selected_search_hit(&state)
+        };
+        let Some(hit) = hit else {
+            return;
+        };
+        let outcome = open_path(&hit.path);
+        self.set_search_outcome(app, outcome, "search_open_failed");
+    }
+
+    fn search_reveal_selected(&self, app: &AppWindow) {
+        let hit = {
+            let state = self.state.borrow();
+            selected_search_hit(&state)
+        };
+        let Some(hit) = hit else {
+            return;
+        };
+        let outcome = reveal_in_folder(&hit.path);
+        self.set_search_outcome(app, outcome, "search_reveal_failed");
+    }
+
+    fn search_copy_selected(&self, app: &AppWindow) {
+        let path = {
+            let state = self.state.borrow();
+            selected_search_hit(&state).map(|hit| hit.path.to_string_lossy().into_owned())
+        };
+        let Some(path) = path else {
+            return;
+        };
+        let outcome = {
+            let mut state = self.state.borrow_mut();
+            copy_to_clipboard(&mut state.search_clipboard, &path)
+        };
+        {
+            let mut state = self.state.borrow_mut();
+            let s = Strings::load(state.language);
+            state.search_result = Some(match outcome {
+                Ok(()) => (s.text("search_copied"), 1),
+                Err(message) => (s.format("search_copy_failed", &[("msg", &message)]), 3),
+            });
+        }
+        self.refresh(app);
+    }
+
+    fn set_search_outcome(&self, app: &AppWindow, outcome: Result<(), String>, error_key: &str) {
+        {
+            let mut state = self.state.borrow_mut();
+            let s = Strings::load(state.language);
+            state.search_result = match outcome {
+                Ok(()) => None,
+                Err(message) => Some((s.format(error_key, &[("msg", &message)]), 3)),
+            };
+        }
+        self.refresh(app);
+    }
+
     // ----- Settings tab -------------------------------------------------
 
     fn settings_date_selected(&self, app: &AppWindow, index: i32) {
@@ -1596,6 +2233,7 @@ impl Controller {
 
     fn confirm_accept(&self, app: &AppWindow) {
         app.set_confirm_visible(false);
+        let mut stats_spawned = false;
         let spawned = {
             let mut state = self.state.borrow_mut();
             let Some(action) = state.confirm.take() else {
@@ -1623,6 +2261,10 @@ impl Controller {
                     update_lang_mismatch(&mut state);
                     persist(&mut state);
                     reset_overview_state(&mut state);
+                    reset_search_state(&mut state);
+                    if app.get_active_tab() == 2 {
+                        stats_spawned = spawn_search_stats(&mut state, false);
+                    }
                     false
                 }
                 ConfirmAction::Undo { op_id } => {
@@ -1652,7 +2294,7 @@ impl Controller {
         };
         sync_settings_text(app, &self.state.borrow());
         self.refresh(app);
-        if spawned {
+        if spawned || stats_spawned {
             self.start_timer(app);
         }
     }
@@ -1686,7 +2328,12 @@ impl Controller {
                             flush_settings_save(&mut st);
                         }
                     }
-                    st.job.is_none() && st.settings_dirty_since.is_none() && !st.overview_loading
+                    st.job.is_none()
+                        && st.settings_dirty_since.is_none()
+                        && !st.overview_loading
+                        && !st.search_stats_loading
+                        && !st.search_indexing
+                        && !st.search_running
                 };
                 if let Some(app) = weak.upgrade() {
                     refresh_all(&app, &state.borrow());
@@ -1971,6 +2618,322 @@ fn selected_overview_entry(state: &AppState) -> Option<DayEntry> {
         .iter()
         .find(|entry| &entry.path == path)
         .cloned()
+}
+
+fn reset_search_state(state: &mut AppState) {
+    if let Some(flag) = &state.search_index_cancel {
+        flag.store(true, Ordering::Relaxed);
+    }
+    if let Some(flag) = &state.search_cancel {
+        flag.store(true, Ordering::Relaxed);
+    }
+    state.search_stats = None;
+    state.search_stats_key = None;
+    state.search_stats_loading = false;
+    state.search_stats_request_key = None;
+    state.search_indexing = false;
+    state.search_index_key = None;
+    state.search_index_cancel = None;
+    state.search_index_progress = None;
+    state.search_running = false;
+    state.search_request_id = state.search_request_id.wrapping_add(1);
+    state.search_request_key = None;
+    state.search_cancel = None;
+    state.search_progress = None;
+    state.search_results = None;
+    state.search_last_query = None;
+    state.search_has_run = false;
+    state.search_display_limit = SEARCH_UI_PAGE;
+    state.search_selected = None;
+    state.search_last_click = None;
+    state.search_error = None;
+    state.search_form_error = None;
+    state.search_result = None;
+}
+
+fn build_search_query(state: &AppState, limit: usize) -> Result<SearchQuery, String> {
+    let s = Strings::load(state.language);
+    let date_from =
+        parse_date(&state.search_date_from_text).map_err(|_| s.text("search_invalid_date"))?;
+    let date_to =
+        parse_date(&state.search_date_to_text).map_err(|_| s.text("search_invalid_date"))?;
+    if let (Some(from), Some(to)) = (date_from, date_to) {
+        if from > to {
+            return Err(s.text("search_invalid_range"));
+        }
+    }
+    let min_size =
+        parse_size_kb(&state.search_min_size_text).map_err(|_| s.text("search_invalid_size"))?;
+    let max_size =
+        parse_size_kb(&state.search_max_size_text).map_err(|_| s.text("search_invalid_size"))?;
+    if let (Some(min), Some(max)) = (min_size, max_size) {
+        if min > max {
+            return Err(s.text("search_invalid_size_range"));
+        }
+    }
+    Ok(SearchQuery {
+        text: state.search_query.trim().to_owned(),
+        mode: state.search_mode,
+        match_mode: state.search_match_mode,
+        regex: state.search_regex,
+        case_sensitive: state.search_case_sensitive,
+        include_ocr: false,
+        kinds: type_filter_at(state.search_type_index)
+            .into_iter()
+            .collect(),
+        extensions: parse_extensions(&state.search_extensions_text),
+        date_from,
+        date_to,
+        min_size,
+        max_size,
+        limit,
+    })
+}
+
+/// Loads index statistics for the selected folder in a background thread.
+fn spawn_search_stats(state: &mut AppState, force: bool) -> bool {
+    let Some(path) = state.selected.clone() else {
+        state.search_stats = None;
+        state.search_stats_key = None;
+        state.search_stats_loading = false;
+        state.search_stats_request_key = None;
+        return false;
+    };
+    if state.search_indexing || state.search_running {
+        return false;
+    }
+    let key = path_key(&path);
+    if state.search_stats_loading && state.search_stats_request_key.as_deref() == Some(key.as_str())
+    {
+        return false;
+    }
+    if !force
+        && state.search_stats.is_some()
+        && state.search_stats_key.as_deref() == Some(key.as_str())
+    {
+        return false;
+    }
+    if !path.is_dir() || state.guard.check(&path).is_err() {
+        state.search_stats = None;
+        state.search_stats_key = None;
+        state.search_stats_loading = false;
+        state.search_stats_request_key = None;
+        return false;
+    }
+    let tx = state.tx.clone();
+    let paths = state.paths.clone();
+    state.search_stats_loading = true;
+    state.search_stats_request_key = Some(key.clone());
+    state.search_error = None;
+    std::thread::spawn(move || {
+        let result = SearchIndex::open(&paths, &path).and_then(|index| index.stats());
+        let _ = tx.send(WorkerEvent::SearchStatsDone {
+            folder_key: key,
+            result,
+        });
+    });
+    true
+}
+
+/// Starts a background incremental indexing run for the selected folder.
+fn spawn_search_index(state: &mut AppState) -> bool {
+    if state.search_indexing || state.search_running || state.search_stats_loading {
+        return false;
+    }
+    let Some(path) = state.selected.clone() else {
+        return false;
+    };
+    if !path.is_dir() || state.guard.check(&path).is_err() {
+        return false;
+    }
+    let settings = state
+        .config
+        .folder(&path)
+        .cloned()
+        .unwrap_or_else(|| FolderSettings::new(&path));
+    let options = IndexOptions {
+        include_content: settings.search.index_content,
+        max_file_size_mb: u64::from(settings.search.max_file_size_mb.max(1)),
+        max_text_kb: settings.search.max_text_kb.max(1) as usize,
+    };
+    let key = path_key(&path);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let tx = state.tx.clone();
+    let paths = state.paths.clone();
+    state.search_indexing = true;
+    state.search_index_key = Some(key.clone());
+    state.search_index_cancel = Some(Arc::clone(&cancel));
+    state.search_index_progress = None;
+    state.search_error = None;
+    state.search_form_error = None;
+    state.search_result = None;
+    std::thread::spawn(move || {
+        let result = (|| -> Result<(IndexReport, IndexStats), CoreError> {
+            let mut index = SearchIndex::open(&paths, &path)?;
+            let progress_tx = tx.clone();
+            let progress_key = key.clone();
+            let report = index.reindex(&options, &cancel, |progress| {
+                let _ = progress_tx.send(WorkerEvent::SearchIndexProgress {
+                    folder_key: progress_key.clone(),
+                    progress,
+                });
+            })?;
+            let stats = index.stats()?;
+            Ok((report, stats))
+        })();
+        let _ = tx.send(WorkerEvent::SearchIndexDone {
+            folder_key: key,
+            result,
+        });
+    });
+    true
+}
+
+/// Validates the current form and starts a fresh search (new results page).
+fn spawn_search_from_form(state: &mut AppState) -> bool {
+    if state.search_indexing || state.search_running || state.search_stats_loading {
+        return false;
+    }
+    let Some(path) = state.selected.clone() else {
+        return false;
+    };
+    let s = Strings::load(state.language);
+    if !path.is_dir() {
+        state.search_error = Some(s.text("overview_error_missing"));
+        state.search_results = None;
+        state.search_has_run = false;
+        return false;
+    }
+    if let Err(block) = state.guard.check(&path) {
+        state.search_error = Some(format!(
+            "{}{}",
+            s.get("sort_status_blocked"),
+            block_reason_label(&s, block.reason())
+        ));
+        state.search_results = None;
+        state.search_has_run = false;
+        return false;
+    }
+    if state.search_query.trim().is_empty() {
+        state.search_results = None;
+        state.search_last_query = None;
+        state.search_has_run = false;
+        state.search_error = None;
+        state.search_form_error = None;
+        state.search_selected = None;
+        state.search_last_click = None;
+        return false;
+    }
+    let query = match build_search_query(state, SEARCH_FETCH_STEP) {
+        Ok(query) => query,
+        Err(message) => {
+            state.search_form_error = Some(message);
+            state.search_error = None;
+            state.search_results = None;
+            state.search_has_run = false;
+            state.search_selected = None;
+            state.search_last_click = None;
+            return false;
+        }
+    };
+    state.search_form_error = None;
+    state.search_error = None;
+    begin_search(state, path, query, false)
+}
+
+fn rerun_search_if_active(state: &mut AppState) -> bool {
+    if !state.search_has_run || state.search_query.trim().is_empty() {
+        return false;
+    }
+    spawn_search_from_form(state)
+}
+
+fn begin_search(
+    state: &mut AppState,
+    path: PathBuf,
+    query: SearchQuery,
+    preserve_results: bool,
+) -> bool {
+    if state.search_indexing || state.search_running {
+        return false;
+    }
+    let key = path_key(&path);
+    let cancel = Arc::new(AtomicBool::new(false));
+    state.search_request_id = state.search_request_id.wrapping_add(1);
+    let request_id = state.search_request_id;
+    let tx = state.tx.clone();
+    let paths = state.paths.clone();
+    state.search_running = true;
+    state.search_request_key = Some(key.clone());
+    state.search_cancel = Some(Arc::clone(&cancel));
+    state.search_progress = None;
+    state.search_error = None;
+    state.search_result = None;
+    state.search_has_run = true;
+    state.search_last_query = Some(query.clone());
+    state.search_selected = None;
+    state.search_last_click = None;
+    if !preserve_results {
+        state.search_results = None;
+        state.search_display_limit = SEARCH_UI_PAGE;
+    }
+    let folder_key = key.clone();
+    std::thread::spawn(move || {
+        let outcome = (|| -> Result<SearchOutcome, CoreError> {
+            let index = SearchIndex::open(&paths, &path)?;
+            let stats = index.stats()?;
+            if stats.files == 0 {
+                return Ok(SearchOutcome::IndexEmpty { stats });
+            }
+            let progress_tx = tx.clone();
+            let progress_key = folder_key.clone();
+            let mut progress = |progress: SearchProgress| {
+                let _ = progress_tx.send(WorkerEvent::SearchProgress {
+                    request_id,
+                    folder_key: progress_key.clone(),
+                    progress,
+                });
+            };
+            let results = index.search(&query, &cancel, &mut progress)?;
+            Ok(SearchOutcome::Done { results, stats })
+        })();
+        let _ = tx.send(WorkerEvent::SearchDone {
+            request_id,
+            folder_key,
+            result: outcome,
+        });
+    });
+    true
+}
+
+fn search_hit_at(state: &AppState, index: i32) -> Option<SearchHit> {
+    if index < 0 {
+        return None;
+    }
+    let results = state.search_results.as_ref()?;
+    results
+        .hits
+        .iter()
+        .take(state.search_display_limit)
+        .nth(index as usize)
+        .cloned()
+}
+
+fn selected_search_hit(state: &AppState) -> Option<SearchHit> {
+    let path = state.search_selected.as_ref()?;
+    let results = state.search_results.as_ref()?;
+    results.hits.iter().find(|hit| &hit.path == path).cloned()
+}
+
+fn format_search_core_error(s: &Strings, err: &CoreError) -> String {
+    match err {
+        CoreError::InvalidInput(message) if message.starts_with("invalid regex:") => {
+            let detail = message.trim_start_matches("invalid regex:").trim();
+            s.format("search_invalid_regex", &[("msg", detail)])
+        }
+        CoreError::InvalidInput(message) => s.format("search_invalid_query", &[("msg", message)]),
+        _ => s.format("search_error", &[("msg", &err.to_string())]),
+    }
 }
 
 fn copy_to_clipboard(clipboard: &mut Option<arboard::Clipboard>, text: &str) -> Result<(), String> {
@@ -2385,8 +3348,10 @@ fn apply_events(state: &mut AppState, events: Vec<WorkerEvent>) {
                 reload_journal(state);
                 state.journal_selected_id = Some(operation.id.clone());
                 normalize_journal_selection(state);
-                // The overview reflects the file system: rescan on next visit.
+                // The overview and search results reflect the file system:
+                // rescan or re-index on the next visit.
                 reset_overview_state(state);
+                reset_search_state(state);
             }
             WorkerEvent::ExecuteDone(Err(err)) => {
                 state.job = None;
@@ -2407,6 +3372,7 @@ fn apply_events(state: &mut AppState, events: Vec<WorkerEvent>) {
                 state.journal_selected_id = Some(operation.id.clone());
                 normalize_journal_selection(state);
                 reset_overview_state(state);
+                reset_search_state(state);
             }
             WorkerEvent::UndoDone(Err(err)) => {
                 state.job = None;
@@ -2417,6 +3383,7 @@ fn apply_events(state: &mut AppState, events: Vec<WorkerEvent>) {
                 state.journal_result = Some((format_error(state.language, &err), 3));
                 reload_journal(state);
                 reset_overview_state(state);
+                reset_search_state(state);
             }
             WorkerEvent::OverviewDone { folder_key, result } => {
                 if state.overview_request_key.as_deref() == Some(folder_key.as_str()) {
@@ -2437,6 +3404,136 @@ fn apply_events(state: &mut AppState, events: Vec<WorkerEvent>) {
                             state.overview_selected_entry = None;
                             state.overview_error = Some(format_overview_error(&s, &err));
                         }
+                    }
+                }
+            }
+            WorkerEvent::SearchStatsDone { folder_key, result } => {
+                if state.search_stats_request_key.as_deref() == Some(folder_key.as_str()) {
+                    state.search_stats_loading = false;
+                    state.search_stats_request_key = None;
+                    let s = Strings::load(state.language);
+                    match result {
+                        Ok(stats) => {
+                            state.search_stats = Some(stats);
+                            state.search_stats_key = Some(folder_key);
+                            state.search_error = None;
+                        }
+                        Err(err) => {
+                            state.search_stats = None;
+                            state.search_stats_key = None;
+                            state.search_error =
+                                Some(s.format("search_index_error", &[("msg", &err.to_string())]));
+                        }
+                    }
+                }
+            }
+            WorkerEvent::SearchIndexProgress {
+                folder_key,
+                progress,
+            } => {
+                if state.search_indexing
+                    && state.search_index_key.as_deref() == Some(folder_key.as_str())
+                {
+                    state.search_index_progress = Some(progress);
+                }
+            }
+            WorkerEvent::SearchIndexDone { folder_key, result } => {
+                if state.search_indexing
+                    && state.search_index_key.as_deref() == Some(folder_key.as_str())
+                {
+                    state.search_indexing = false;
+                    state.search_index_key = None;
+                    state.search_index_cancel = None;
+                    state.search_index_progress = None;
+                    let s = Strings::load(state.language);
+                    match result {
+                        Ok((report, stats)) => {
+                            state.search_stats = Some(stats);
+                            state.search_stats_key = Some(folder_key);
+                            state.search_stats_loading = false;
+                            state.search_stats_request_key = None;
+                            state.search_error = None;
+                            let (text, kind) = format_index_report(&s, &report);
+                            state.search_result = Some((text, kind));
+                            if state.search_has_run && state.search_last_query.is_some() {
+                                let _ = spawn_search_from_form(state);
+                            }
+                        }
+                        Err(err) => {
+                            state.search_error =
+                                Some(s.format("search_index_error", &[("msg", &err.to_string())]));
+                        }
+                    }
+                }
+            }
+            WorkerEvent::SearchProgress {
+                request_id,
+                folder_key,
+                progress,
+            } => {
+                if state.search_running
+                    && state.search_request_id == request_id
+                    && state.search_request_key.as_deref() == Some(folder_key.as_str())
+                {
+                    state.search_progress = Some(progress);
+                }
+            }
+            WorkerEvent::SearchDone {
+                request_id,
+                folder_key,
+                result,
+            } => {
+                let current = state.search_running
+                    && state.search_request_id == request_id
+                    && state.search_request_key.as_deref() == Some(folder_key.as_str());
+                if !current {
+                    continue;
+                }
+                state.search_running = false;
+                state.search_request_key = None;
+                state.search_cancel = None;
+                state.search_progress = None;
+                let s = Strings::load(state.language);
+                match result {
+                    Ok(SearchOutcome::Done { results, stats }) => {
+                        state.search_stats = Some(stats);
+                        state.search_stats_key = Some(folder_key);
+                        state.search_stats_loading = false;
+                        state.search_stats_request_key = None;
+                        state.search_error = None;
+                        state.search_display_limit =
+                            state.search_display_limit.min(results.hits.len());
+                        state.search_results = Some(results);
+                        state.search_selected = None;
+                        state.search_last_click = None;
+                    }
+                    Ok(SearchOutcome::IndexEmpty { stats }) => {
+                        state.search_stats = Some(stats);
+                        state.search_stats_key = Some(folder_key);
+                        state.search_stats_loading = false;
+                        state.search_stats_request_key = None;
+                        state.search_error = None;
+                        state.search_results = Some(SearchResults::default());
+                        state.search_display_limit = 0;
+                        state.search_selected = None;
+                        state.search_last_click = None;
+                    }
+                    Err(CoreError::Cancelled) => {
+                        state.search_result = Some((s.text("search_cancelled"), 2));
+                        if let Some(results) = state.search_results.as_ref() {
+                            state.search_display_limit =
+                                state.search_display_limit.min(results.hits.len());
+                        } else {
+                            state.search_has_run = false;
+                        }
+                    }
+                    Err(err) => {
+                        state.search_error = Some(format_search_core_error(&s, &err));
+                        state.search_results = None;
+                        state.search_has_run = false;
+                        state.search_display_limit = SEARCH_UI_PAGE;
+                        state.search_selected = None;
+                        state.search_last_click = None;
                     }
                 }
             }
@@ -3060,6 +4157,248 @@ fn refresh_all(app: &AppWindow, state: &AppState) {
         app.set_overview_result_kind(0);
     }
 
+    // ----- Search tab ---------------------------------------------------
+    app.set_search_has_folders(!folders.is_empty());
+    let (search_folder_ready, search_folder_error) = match &state.selected {
+        Some(path) => match state.guard.check(path) {
+            Err(block) => (
+                false,
+                format!(
+                    "{}{}",
+                    s.get("sort_status_blocked"),
+                    block_reason_label(&s, block.reason())
+                ),
+            ),
+            Ok(()) if !path.is_dir() => (false, s.text("overview_error_missing")),
+            Ok(()) => (true, String::new()),
+        },
+        None => (false, String::new()),
+    };
+    let search_working = state.search_indexing || state.search_running;
+    let search_input_enabled =
+        search_folder_ready && !search_working && !state.search_stats_loading;
+    app.set_search_input_enabled(search_input_enabled);
+    app.set_search_busy(search_working);
+    app.set_search_can_index(search_input_enabled);
+    app.set_search_can_run(search_input_enabled && !state.search_query.trim().is_empty());
+    app.set_search_can_clear(
+        !search_working
+            && (!state.search_query.trim().is_empty()
+                || !state.search_extensions_text.trim().is_empty()
+                || !state.search_date_from_text.trim().is_empty()
+                || !state.search_date_to_text.trim().is_empty()
+                || !state.search_min_size_text.trim().is_empty()
+                || !state.search_max_size_text.trim().is_empty()
+                || state.search_type_index != 0
+                || state.search_results.is_some()
+                || state.search_has_run),
+    );
+    app.set_search_can_cancel(
+        search_working && (state.search_index_cancel.is_some() || state.search_cancel.is_some()),
+    );
+    let index_empty = state
+        .search_stats
+        .as_ref()
+        .is_some_and(|stats| stats.files == 0);
+    app.set_search_index_primary(index_empty);
+    app.set_search_slow_hint(
+        state.search_mode != SearchMode::Name
+            && (state.search_regex || state.search_case_sensitive),
+    );
+    app.set_search_mode_index(match state.search_mode {
+        SearchMode::Name => 0,
+        SearchMode::Content => 1,
+        SearchMode::Both => 2,
+    });
+    app.set_search_match_index(match state.search_match_mode {
+        MatchMode::All => 0,
+        MatchMode::Any => 1,
+    });
+    app.set_search_regex(state.search_regex);
+    app.set_search_case_sensitive(state.search_case_sensitive);
+
+    let type_labels: Vec<SharedString> = type_filter_labels(&s, overview_folder_language)
+        .into_iter()
+        .map(SharedString::from)
+        .collect();
+    let type_index = state
+        .search_type_index
+        .min(type_labels.len().saturating_sub(1));
+    let type_text = type_labels.get(type_index).cloned().unwrap_or_default();
+    app.set_search_type_items(ModelRc::new(VecModel::from(type_labels)));
+    app.set_search_type_index(type_index as i32);
+    app.set_search_type_text(type_text);
+
+    let search_index_status = if !search_folder_ready {
+        String::new()
+    } else if state.search_stats_loading
+        || (state.search_indexing
+            && state
+                .search_stats
+                .as_ref()
+                .is_none_or(|stats| stats.files == 0))
+    {
+        if state.search_indexing {
+            s.text("search_indexing")
+        } else {
+            s.text("search_index_loading")
+        }
+    } else if let Some(stats) = &state.search_stats {
+        format_index_status(&s, state.language, stats)
+    } else {
+        String::new()
+    };
+    app.set_search_index_status(SharedString::from(search_index_status));
+
+    let (search_progress, search_progress_text) = if state.search_indexing {
+        match &state.search_index_progress {
+            Some(progress) if progress.total > 0 => (
+                (progress.done as f32 / progress.total as f32).clamp(0.0, 1.0),
+                format!(
+                    "{} / {} · {}",
+                    progress.done, progress.total, progress.current
+                ),
+            ),
+            Some(progress) => (
+                0.0,
+                format!("{} · {}", s.get("search_indexing"), progress.current),
+            ),
+            None => (0.0, s.text("search_indexing")),
+        }
+    } else if state.search_running {
+        match &state.search_progress {
+            Some(progress) if progress.total > 0 => (
+                (progress.done as f32 / progress.total as f32).clamp(0.0, 1.0),
+                format!(
+                    "{} / {} · {}",
+                    progress.done, progress.total, progress.current
+                ),
+            ),
+            Some(progress) => (
+                0.0,
+                format!("{} · {}", s.get("search_running"), progress.current),
+            ),
+            None => (0.0, s.text("search_running")),
+        }
+    } else {
+        (0.0, String::new())
+    };
+    app.set_search_progress(search_progress);
+    app.set_search_progress_text(SharedString::from(search_progress_text));
+
+    let search_error_text = if !search_folder_error.is_empty() {
+        search_folder_error
+    } else {
+        state
+            .search_error
+            .clone()
+            .or_else(|| state.search_form_error.clone())
+            .unwrap_or_default()
+    };
+    app.set_search_error_text(SharedString::from(search_error_text));
+    if let Some((text, kind)) = &state.search_result {
+        app.set_search_result_text(SharedString::from(text.clone()));
+        app.set_search_result_kind(*kind);
+    } else {
+        app.set_search_result_text(SharedString::default());
+        app.set_search_result_kind(0);
+    }
+
+    let results = state.search_results.as_ref();
+    let results_title = match results {
+        Some(results) => s.format(
+            "search_results_title",
+            &[("n", &results.total_matches.to_string())],
+        ),
+        None if state.search_indexing => s.text("search_indexing"),
+        None => s.text("search_results"),
+    };
+    app.set_search_results_title(SharedString::from(results_title));
+    let displayed = results
+        .map(|results| results.hits.len().min(state.search_display_limit))
+        .unwrap_or(0);
+    let total = results.map(|results| results.total_matches).unwrap_or(0);
+    let rows_have_hits = results.is_some_and(|results| !results.hits.is_empty());
+    let (empty_text, empty_go_sort) = if folders.is_empty() {
+        (s.text("search_no_folders"), true)
+    } else if !search_folder_ready {
+        (s.text("search_need_folder"), false)
+    } else if rows_have_hits {
+        (String::new(), false)
+    } else if index_empty && !state.search_indexing {
+        (s.text("search_index_empty_results"), false)
+    } else if search_working {
+        (
+            if state.search_indexing {
+                s.text("search_indexing")
+            } else {
+                s.text("search_running")
+            },
+            false,
+        )
+    } else if state.search_has_run {
+        (s.text("search_no_results"), false)
+    } else {
+        (s.text("search_empty_prompt"), false)
+    };
+    app.set_search_empty_text(SharedString::from(empty_text));
+    app.set_search_empty_go_sort(empty_go_sort);
+
+    let search_rows: Vec<SearchRow> = match results {
+        Some(results) => results
+            .hits
+            .iter()
+            .take(displayed)
+            .map(|hit| {
+                let (name, snippet) = hit_segments(hit, &s);
+                let [name0, name1, name2, name3, name4] = name;
+                let [snippet0, snippet1, snippet2, snippet3, snippet4] = snippet;
+                SearchRow {
+                    name0: SharedString::from(name0),
+                    name1: SharedString::from(name1),
+                    name2: SharedString::from(name2),
+                    name3: SharedString::from(name3),
+                    name4: SharedString::from(name4),
+                    path: SharedString::from(format!("…/{}", hit.rel_path)),
+                    kind: SharedString::from(hit.kind.folder_name(overview_folder_language)),
+                    size: SharedString::from(format_size(hit.size)),
+                    snippet0: SharedString::from(snippet0),
+                    snippet1: SharedString::from(snippet1),
+                    snippet2: SharedString::from(snippet2),
+                    snippet3: SharedString::from(snippet3),
+                    snippet4: SharedString::from(snippet4),
+                }
+            })
+            .collect(),
+        None => Vec::new(),
+    };
+    let selected_search_index = state
+        .search_selected
+        .as_ref()
+        .and_then(|selected| {
+            results.and_then(|results| {
+                results
+                    .hits
+                    .iter()
+                    .take(displayed)
+                    .position(|hit| &hit.path == selected)
+            })
+        })
+        .map(|index| index as i32)
+        .unwrap_or(-1);
+    app.set_search_rows(ModelRc::new(VecModel::from(search_rows)));
+    app.set_search_selected_index(selected_search_index);
+    app.set_search_has_selected(selected_search_index >= 0);
+    app.set_search_has_more(
+        !search_working && results.is_some_and(|results| displayed < results.total_matches),
+    );
+    let search_note = if results.is_some() && total > 0 {
+        format!("{}: {} / {}", s.get("sort_shown"), displayed, total)
+    } else {
+        String::new()
+    };
+    app.set_search_note_text(SharedString::from(search_note));
+
     // ----- Settings tab -------------------------------------------------
     app.set_settings_folder_count(folders.len() as i32);
     app.set_settings_folder_index(selected_index as i32);
@@ -3481,5 +4820,31 @@ mod overview_tests {
         let (_, missing_index, _) =
             build_overview_chips(&day, &ru, FolderLanguage::Ru, Some(FileType::Video));
         assert_eq!(missing_index, 0);
+    }
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::*;
+
+    #[test]
+    fn search_core_errors_are_mapped_to_friendly_messages() {
+        let ru = Strings::load(Language::Ru);
+        let en = Strings::load(Language::En);
+
+        let regex = CoreError::InvalidInput("invalid regex: missing )".to_owned());
+        let ru_text = format_search_core_error(&ru, &regex);
+        assert!(ru_text.contains("регулярное выражение"), "{ru_text}");
+        assert!(ru_text.contains("missing )"), "{ru_text}");
+        assert!(!ru_text.contains("invalid regex:"), "{ru_text}");
+
+        let en_text = format_search_core_error(&en, &regex);
+        assert!(en_text.contains("Invalid regular expression"), "{en_text}");
+
+        let invalid = CoreError::InvalidInput("bad filter".to_owned());
+        assert!(format_search_core_error(&ru, &invalid).contains("bad filter"));
+        let failed = CoreError::Search("database is locked".to_owned());
+        assert!(format_search_core_error(&en, &failed).contains("Search error"));
+        assert!(format_search_core_error(&en, &failed).contains("database is locked"));
     }
 }

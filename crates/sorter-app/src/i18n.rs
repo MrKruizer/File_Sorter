@@ -174,6 +174,37 @@ pub fn apply_language(app: &AppWindow, language: Language) {
     app.set_t_overview_empty(s.get("overview_empty").into());
     app.set_t_overview_loading(s.get("overview_loading").into());
 
+    // Search tab (static labels).
+    app.set_t_search_index(s.get("search_index").into());
+    app.set_t_search_find(s.get("search_find").into());
+    app.set_t_search_clear(s.get("search_clear").into());
+    app.set_t_search_placeholder(s.get("search_placeholder").into());
+    app.set_t_search_mode(s.get("search_mode").into());
+    app.set_t_search_mode_name(s.get("search_mode_name").into());
+    app.set_t_search_mode_content(s.get("search_mode_content").into());
+    app.set_t_search_mode_both(s.get("search_mode_both").into());
+    app.set_t_search_words(s.get("search_words").into());
+    app.set_t_search_words_all(s.get("search_words_all").into());
+    app.set_t_search_words_any(s.get("search_words_any").into());
+    app.set_t_search_regex(s.get("search_regex").into());
+    app.set_t_search_case(s.get("search_case").into());
+    app.set_t_search_type(s.get("search_type").into());
+    app.set_t_search_extensions(s.get("search_extensions").into());
+    app.set_t_search_extensions_placeholder(s.get("search_extensions_placeholder").into());
+    app.set_t_search_date(s.get("search_date").into());
+    app.set_t_search_date_from_placeholder(s.get("search_date_from_placeholder").into());
+    app.set_t_search_date_to_placeholder(s.get("search_date_to_placeholder").into());
+    app.set_t_search_size(s.get("search_size").into());
+    app.set_t_search_size_from_placeholder(s.get("search_size_from_placeholder").into());
+    app.set_t_search_size_to_placeholder(s.get("search_size_to_placeholder").into());
+    app.set_t_search_ocr(s.get("search_ocr").into());
+    app.set_t_search_ocr_soon(s.get("search_ocr_soon").into());
+    app.set_t_search_slow_hint(s.get("search_slow_hint").into());
+    app.set_t_search_no_folders(s.get("search_no_folders").into());
+    app.set_t_search_go_sort(s.get("search_go_sort").into());
+    app.set_t_search_col_name_path(s.get("search_col_name_path").into());
+    app.set_t_search_col_snippet(s.get("search_col_snippet").into());
+
     // Settings tab (static labels).
     app.set_t_settings_folders_title(s.get("settings_folders_title").into());
     app.set_t_settings_general(s.get("settings_general").into());
