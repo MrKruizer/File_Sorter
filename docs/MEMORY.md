@@ -32,6 +32,13 @@
 
 Выбрана GPL-3.0-only: Slint используется по GPLv3 (без требования AboutSlint/бейджа, которое действует для Royalty-free 2.0), проще для открытого репозитория. Альтернатива MIT/Apache-2.0 потребовала бы атрибуции Slint. README — пользовательский (возможности, скриншоты, быстрый старт, безопасность, участие, лицензия); технические детали — docs/DEVELOPMENT.md; сторонние компоненты — docs/THIRD_PARTY.md. Локальный .cargo/config.toml, target/, node_modules/, .opencode/memory/memory.jsonl, релизные архивы и IDE/OS-мусор исключены через .gitignore. Локальный git repo инициализирован (main), remote — позже.
 
+### M-20261222062925076 — В git только проект: OpenCode/ассистентские файлы игнорируются
+
+- Дата: 2026-12-22 06:29:25 UTC
+- Теги: repo, gitignore, opencode
+
+По требованию пользователя всё, что касается OpenCode и AI-ассистента, исключено из git: .opencode/ (навыки, плагин, MCP, память), AGENTS.md, docs/extensions/, opencode.json(c), CLAUDE.md. Файлы остаются локально на диске для работы ассистента, но не коммитятся. Проектная документация (docs/DEVELOPMENT.md, THIRD_PARTY.md, PROJECT_STATE.md, PROJECT_MAP.md, MEMORY.md, TASKS.md) очищена от ссылок на dev-расширения; PROJECT_MAP строится без .opencode/.cargo/AGENTS/docs/extensions.
+
 ## Факты
 
 ### M-20261221105708-03 — Среда разработки

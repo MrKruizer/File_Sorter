@@ -1,7 +1,7 @@
 # Задачи проекта Sorter
 
 > Файл генерируется из `docs/tasks.json` инструментом `project_tasks`. Не редактировать вручную.
-> Обновлено: 2026-12-22T05:38:15.978Z
+> Обновлено: 2026-12-22T06:29:25.111Z
 
 ## Сводка
 
@@ -160,7 +160,7 @@ Windows installer + portable exe/zip; Linux пакет/бинарник; отд�
 - Приоритет: `P2`
 - Область: `docs`
 - Создано: 2026-12-21T10:56:25.778Z
-- Обновлено: 2026-12-22T05:38:15.977Z
+- Обновлено: 2026-12-22T06:29:25.104Z
 
 **Критерии приёмки:**
 
@@ -168,7 +168,7 @@ docs/PROJECT_MAP.md обновляется после структурных и�
 
 **Заметки:**
 
-Подготовлен открытый репозиторий: новый пользовательский README.md, технические детали в docs/DEVELOPMENT.md, docs/THIRD_PARTY.md, LICENSE (GPL-3.0-only), скриншоты docs/assets/, .gitattributes, обновлён .gitignore (исключены target/, node_modules/, .cargo/config.toml, .opencode/memory/memory.jsonl, portable-данные, релизные архивы, IDE/OS-мусор). Локальный git init (main), remote будет добавлен позже.
+Репозиторий содержит только проект: README.md, docs/DEVELOPMENT.md, docs/THIRD_PARTY.md, LICENSE (GPL-3.0-only), docs/assets/, .gitattributes, .gitignore. Всё, что касается OpenCode/ассистента (.opencode/, AGENTS.md, docs/extensions/, opencode.json(c), CLAUDE.md), исключено из git и остаётся локально. Локальный .cargo/config.toml, target/, node_modules/, .opencode/memory/memory.jsonl также игнорируются. Remote будет добавлен по ссылке пользователя.
 
 ### T-001 — Подготовить окружение и расширения разработки
 

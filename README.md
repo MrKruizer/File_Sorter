@@ -101,7 +101,7 @@ cargo run -p sorter-app
 
 ## Участие в разработке
 
-Issues и pull requests приветствуются. Перед PR прочитайте [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) и [AGENTS.md](AGENTS.md) (правила безопасности и работы с файлами), затем выполните:
+Issues и pull requests приветствуются. Перед PR прочитайте [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md), затем выполните:
 
 ```bash
 cargo fmt --all -- --check

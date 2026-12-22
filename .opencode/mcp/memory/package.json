@@ -1,9 +1,0 @@
-﻿{
-  "name": "sorter-mcp-memory",
-  "private": true,
-  "version": "1.0.0",
-  "description": "Pinned local install of the official MCP memory server",
-  "dependencies": {
-    "@modelcontextprotocol/server-memory": "2.2.4"
-  }
-}

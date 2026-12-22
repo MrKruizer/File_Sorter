@@ -23,14 +23,14 @@
 ## Сделано
 
 - [x] Зафиксированы требования: `docs/REQUIREMENTS.md`.
-- [x] Инструкции для агентов: `AGENTS.md`.
+- [x] Инструкции для агентов (локально, вне git): `AGENTS.md`.
 - [x] Установлен Rust stable (rustup).
-- [x] Проектные навыки: `project-design`, `project-memory`, `project-map`, `project-tasks`, `project-testing`, `ui-design`.
-- [x] Курируемые навыки Sumi (5 шт.) с аудитом и манифестом SHA-256.
-- [x] Локальный плагин `project-toolkit` (0 внешних зависимостей): инструменты `project_map`, `project_tasks`, `project_note`; загружен, инструменты доступны.
-- [x] MCP `memory`: официальный `@modelcontextprotocol/server-memory@2.2.4`, локальная установка, файл `.opencode/memory/memory.jsonl`; подключён (9 инструментов), smoke-тест пройден.
+- [x] Проектные навыки (локально, вне git): `project-design`, `project-memory`, `project-map`, `project-tasks`, `project-testing`, `ui-design`.
+- [x] Курируемые навыки Sumi (локально, вне git; 5 шт.) с аудитом и манифестом SHA-256.
+- [x] Локальный плагин `project-toolkit` (вне git; 0 внешних зависимостей): инструменты `project_map`, `project_tasks`, `project_note`.
+- [x] MCP `memory` (локально, вне git): официальный `@modelcontextprotocol/server-memory@2.2.4`, файл `.opencode/memory/memory.jsonl`; 9 инструментов, smoke-тест пройден.
 - [x] Доска задач: `docs/TASKS.md` / `docs/tasks.json` (T-001…T-019).
-- [x] Аудит расширений: `docs/extensions/EXTENSIONS_AUDIT.md`.
+- [x] Аудит расширений (локально, вне git): `docs/extensions/EXTENSIONS_AUDIT.md`.
 - [x] Дизайн (T-002, T-003): `docs/design/000-index.md` (ADR), `001-architecture.md`, `002-config-storage.md`, `003-safety-journal-undo.md`, `004-search-index.md`, `005-file-types.md` (17 типов, 479 расширений), `006-ui.md` (5 вкладок, макеты, состояния).
 - [x] T-004: workspace (`Cargo.toml`, `Cargo.lock`, `crates/sorter-core`, `crates/sorter-app`), Slint **1.19.1**, `serde_json 1.0.157`, `thiserror 2.x`; UI-каркас: 5 вкладок-заглушек, переключение RU/EN (i18n JSON + тест паритета), статус-бар; `README.md`.
   - Сборка: `cargo build -p sorter-app` — успешно (первая сборка Slint ~15 мин, последующие ~20 с).
@@ -68,16 +68,13 @@
 - Тесты `path_guard`/`scan` используют временные каталоги в `target/test-tmp`, а не `%TEMP%`: на Windows `%TEMP%` лежит под `%LOCALAPPDATA%` и блокируется path guard.
 - T-008: реальный перенос между двумя томами не проверялся (функции `copy_file_verified`/`copy_dir_verified` и same-volume `move_single` покрыты тестами); занятые/locked-файлы и длинные пути (`\\?\`) не симулировались; сбои восстановления backup и отката вложений при частичном сбое покрыты не все; UI-интеграция журнала/отката — T-013.
 - T-009: выбор папки — ввод пути + выпадающий список сохранённых (нативный диалог ОС не подключён); в панели конфликта показывается первый ожидающий конфликт (остальные разрешаются последовательно, «Применить ко всем» работает); таблица плана в UI ограничена 300 строками (полный план в памяти); горячие клавиши, ограничение min-size окна, тёмная тема и кнопка отката в «Сортировке» — позже (T-013/T-018); стандартные Fluent-контролы заменены кастомными из-за тёмной системной палитры.
-- Глобальный MCP `obsidian-blade` в пользовательском конфиге падает по таймауту (не относится к проекту; не трогали).
-- `opencode` 1.19.5 — CLI-команды видят конфиг в V1-режиме и ругаются на V2-поле `plugins`; сервер (V2) при этом загружает плагины. В проекте `plugins` не указывается — работает автообнаружение `.opencode/plugins/*/index.js`.
 
 ## Репозиторий и лицензия
 
-- Локальный git-репозиторий инициализирован (ветка `main`), remote пока не добавлен — ссылка будет добавлена позже.
+- Локальный git-репозиторий инициализирован (ветка `main`); remote будет добавлен, когда пользователь пришлёт ссылку.
 - Лицензия: **GPL-3.0-only** (`LICENSE`), совместима с использованием Slint по GPLv3 и не требует отдельных атрибуций Royalty-free-лицензии. Лицензия указана в `Cargo.toml` workspace и обоих крейтов.
 - Пользовательский `README.md`; технические детали вынесены в `docs/DEVELOPMENT.md`; сторонние компоненты — `docs/THIRD_PARTY.md`; скриншоты — `docs/assets/`.
-- `.gitignore` исключает `target/`, `node_modules/`, локальный `.cargo/config.toml`, локальную память `.opencode/memory/memory.jsonl`, portable-данные, покрытие, релизные архивы и IDE/OS-мусор. `.cargo/config.toml` остаётся локальным для сборки на этой машине.
-- `.opencode/opencode.jsonc` использует переносимый лаунчер `.opencode/mcp/memory/run.mjs` (без абсолютных путей).
+- В git входит только проект. `.gitignore` исключает `target/`, `node_modules/`, локальный `.cargo/config.toml`, portable-данные, покрытие, релизные архивы, IDE/OS-мусор, а также всё, что касается OpenCode/ассистента: `.opencode/`, `AGENTS.md`, `docs/extensions/`, `opencode.json(c)`, `CLAUDE.md`. Эти файлы остаются на диске локально, но не коммитятся.
 
 ## Следующие шаги
 

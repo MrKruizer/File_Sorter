@@ -271,9 +271,9 @@
       "area": "docs",
       "depends_on": [],
       "acceptance": "docs/PROJECT_MAP.md обновляется после структурных изменений; docs/PROJECT_STATE.md отражает этап; решения в docs/MEMORY.md и memory MCP; docs/extensions/EXTENSIONS_AUDIT.md актуален.",
-      "notes": "Подготовлен открытый репозиторий: новый пользовательский README.md, технические детали в docs/DEVELOPMENT.md, docs/THIRD_PARTY.md, LICENSE (GPL-3.0-only), скриншоты docs/assets/, .gitattributes, обновлён .gitignore (исключены target/, node_modules/, .cargo/config.toml, .opencode/memory/memory.jsonl, portable-данные, релизные архивы, IDE/OS-мусор). Локальный git init (main), remote будет добавлен позже.",
+      "notes": "Репозиторий содержит только проект: README.md, docs/DEVELOPMENT.md, docs/THIRD_PARTY.md, LICENSE (GPL-3.0-only), docs/assets/, .gitattributes, .gitignore. Всё, что касается OpenCode/ассистента (.opencode/, AGENTS.md, docs/extensions/, opencode.json(c), CLAUDE.md), исключено из git и остаётся локально. Локальный .cargo/config.toml, target/, node_modules/, .opencode/memory/memory.jsonl также игнорируются. Remote будет добавлен по ссылке пользователя.",
       "created_at": "2026-12-21T10:56:25.778Z",
-      "updated_at": "2026-12-22T05:38:15.977Z"
+      "updated_at": "2026-12-22T06:29:25.104Z"
     }
   ]
 }

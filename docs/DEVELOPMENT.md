@@ -14,7 +14,6 @@
 - **Rust:** stable; проверено на **1.100.1** (`x86_64-pc-windows-msvc`). `sorter-app` требует Rust **1.95+** из-за Slint 1.19.1; `sorter-core` — edition 2021, `rust-version = 1.77` (для будущей Win7 legacy-сборки).
 - **Windows:** MSVC C++ Build Tools (x64) и Windows SDK. Проверено с Windows SDK `10.0.22000.0`.
 - **Linux:** X11/Wayland и OpenGL для Slint/winit; сборка и тесты на Linux пока не проверялись.
-- **Node.js ≥ 24 и npm** — только для необязательного dev-MCP `memory` (`.opencode/mcp/memory`).
 - **Tesseract 5.x** с языками `rus` и `eng` — опционально для будущего OCR (T-014).
 
 ## Сборка и запуск
@@ -76,7 +75,6 @@ crates/
 docs/                          # требования, дизайн, состояние, задачи, память
 docs/assets/                   # скриншоты для README
 scripts/msvc-link.cmd          # локальный MSVC-wrapper (см. выше)
-.opencode/                     # необязательные расширения для AI-ассистента
 ```
 
 ## Архитектура вкратце
@@ -99,18 +97,9 @@ scripts/msvc-link.cmd          # локальный MSVC-wrapper (см. выше
 - UI вкладки «Сортировка» проверялся автоматизацией (Win32-клики + скриншоты): добавление папки, анализ, конфликт `ask` → «Переименовать», выполнение, результат, переключение EN.
 - Не покрыто/не проверено: реальный перенос между двумя томами, locked-файлы, длинные пути `\\?\`, Linux-прогон, реальная EXIF-дата фикстурой, hidden-атрибут Windows отдельным тестом; см. `PROJECT_STATE.md`.
 
-## Расширения разработки (`.opencode/`, необязательно)
+## Состав репозитория
 
-Для сборки приложения не нужны; это инструменты для AI-ассистента (OpenCode):
-
-- `.opencode/skills/` — проектные навыки (`project-design`, `project-memory`, `project-map`, `project-tasks`, `project-testing`, `ui-design`) и 5 курируемых навыков Sumi (Apache-2.0; см. `.opencode/third_party/sumi/`).
-- `.opencode/plugins/project-toolkit/` — локальный плагин без внешних зависимостей: инструменты `project.map`, `project.tasks`, `project.note`.
-- `.opencode/mcp/memory/` — официальный `@modelcontextprotocol/server-memory@2.2.4`, локальная установка; лаунчер `run.mjs` задаёт `MEMORY_FILE_PATH=.opencode/memory/memory.jsonl` относительно проекта. Зависимости не коммитятся:
-  ```powershell
-  npm --prefix .opencode/mcp/memory install --ignore-scripts
-  ```
-- Аудит источников и версий: [extensions/EXTENSIONS_AUDIT.md](extensions/EXTENSIONS_AUDIT.md).
-- `AGENTS.md` — правила для агентов; `docs/MEMORY.md` — человекочитаемая память проекта (локальный граф `.opencode/memory/memory.jsonl` в git не входит).
+В git входит только проект: исходники, документация, скрипты сборки и лицензия. Локальные инструменты AI-ассистента (`.opencode/`, `AGENTS.md`, `docs/extensions/`, конфиги `opencode.json(c)`) в репозиторий не входят и перечислены в `.gitignore`.
 
 ## Сборка релизов и совместимость
 
