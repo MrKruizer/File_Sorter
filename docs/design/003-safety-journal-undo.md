@@ -96,7 +96,8 @@ pub struct PlanItem {
     pub conflict: Option<Conflict>,   // конфликт цели
     pub resolution: Resolution,       // planned | skip(reason) | rename | overwrite | ask
     pub skip_reason: Option<SkipReason>,
-    pub warnings: Vec<Warning>,       // exif_fallback, program_files_override, ...
+    pub path_protected: bool,         // перемещение заденет запись PATH (см. 009)
+    pub warnings: Vec<Warning>,       // exif_fallback, ...
 }
 ```
 
@@ -107,6 +108,7 @@ pub struct PlanItem {
 - `skip`: элемент не перемещается (включая attachments); причина `conflict_skipped`.
 - `overwrite`: цель перемещается в backup (`<data>/backups/<op_id>/<n>-<name>`), затем источник встаёт на её место; в журнале фиксируются оба перемещения. Требует явного подтверждения в UI (для политики `overwrite` — отдельный чекбокс/диалог).
 - Детерминированный порядок: файлы по относительному пути, папки после файлов (или по пути); attachments сразу после своего постоянного.
+- **Защита PATH (T-024, 009):** после сканирования `path_protected_children(parent, PATH)` помечает прямых детей, которые являются/содержат записи `PATH`. `SortPlan::has_pending_path_warning()` держит выполнение заблокированным, пока пользователь не вызовет `resolve_path_warning(true)` («Игнорировать» → `Skip` с `PlanSkipReason::PathProtected`) или `resolve_path_warning(false)` («Сортировать всё равно»); `execute_plan` повторно отклоняет план с неразрешённым предупреждением.
 
 ## Выполнение (`execute`)
 

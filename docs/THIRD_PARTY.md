@@ -11,4 +11,4 @@ Sorter распространяется под **GPL-3.0-only** (см. [LICENSE]
 
 ## Rust-крейты
 
-Полный набор зафиксирован в `Cargo.lock`. Основные зависимости: `chrono`, `directories`, `dunce`, `kamadak-exif`, `serde`, `serde_json`, `sha2`, `thiserror`, `uuid`, `tempfile`/`filetime` (dev). Лицензии перечислены в метаданных соответствующих крейтов. Перед бинарным релизом (T-017) необходимо подготовить полный файл уведомлений (например, через `cargo-about`/`cargo-deny`) и включить его в дистрибутив.
+Полный набор зафиксирован в `Cargo.lock`. Основные зависимости: `chrono`, `directories`, `dunce`, `kamadak-exif`, `serde`, `serde_json`, `sha2`, `thiserror`, `uuid`, `tempfile`/`filetime` (dev). Для нативного диалога выбора папки на Windows используется `windows-sys 0.61.2` (© Microsoft Corporation, лицензия MIT OR Apache-2.0; официальные Win32-привязки, уже входившие в дерево зависимостей winit/Slint) — только для целевой платформы `cfg(windows)`. Лицензии перечислены в метаданных соответствующих крейтов. Перед бинарным релизом (T-017) необходимо подготовить полный файл уведомлений (например, через `cargo-about`/`cargo-deny`) и включить его в дистрибутив.

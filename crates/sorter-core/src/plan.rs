@@ -8,7 +8,7 @@ use uuid::Uuid;
 use crate::classify::FileType;
 use crate::config::{ConflictPolicy, DateSource, FolderLanguage, FolderSettings};
 use crate::error::CoreError;
-use crate::path_guard::PathGuard;
+use crate::path_guard::{current_path_entries, path_protected_children, same_path, PathGuard};
 use crate::paths::path_key;
 use crate::scan::{scan_parent, EntryKind, ScanResult, SkippedEntry};
 
@@ -38,6 +38,7 @@ pub enum PlanSkipReason {
     AlreadySorted,
     ConflictSkipped,
     RenameExhausted,
+    PathProtected,
 }
 
 impl PlanSkipReason {
@@ -46,6 +47,7 @@ impl PlanSkipReason {
             Self::AlreadySorted => "already_sorted",
             Self::ConflictSkipped => "conflict_skipped",
             Self::RenameExhausted => "rename_exhausted",
+            Self::PathProtected => "path_protected",
         }
     }
 }
@@ -80,6 +82,8 @@ pub struct PlanItem {
     pub conflict: Option<ConflictInfo>,
     pub resolution: Resolution,
     pub skip_reason: Option<PlanSkipReason>,
+    /// True when moving this direct child would affect a directory listed in PATH.
+    pub path_protected: bool,
     pub size: u64,
     pub date_source_used: DateSource,
     pub date_fallback: bool,
@@ -124,6 +128,8 @@ pub struct SortPlan {
     pub items: Vec<PlanItem>,
     pub skipped: Vec<SkippedEntry>,
     pub scan_total: usize,
+    /// Set when the user chose to ignore or accept the PATH warning.
+    pub path_warning_acknowledged: bool,
 }
 
 impl SortPlan {
@@ -157,6 +163,45 @@ impl SortPlan {
             .iter()
             .filter(|item| item.resolution == Resolution::Pending)
             .count()
+    }
+
+    /// Items whose move would affect an entry from PATH and still need a decision.
+    pub fn path_warning_items(&self) -> Vec<&PlanItem> {
+        if self.path_warning_acknowledged {
+            return Vec::new();
+        }
+        self.items
+            .iter()
+            .filter(|item| {
+                item.path_protected
+                    && matches!(
+                        item.resolution,
+                        Resolution::Pending
+                            | Resolution::Move
+                            | Resolution::Rename
+                            | Resolution::Overwrite
+                    )
+            })
+            .collect()
+    }
+
+    pub fn has_pending_path_warning(&self) -> bool {
+        !self.path_warning_items().is_empty()
+    }
+
+    /// Resolves the PATH warning: `ignore = true` marks protected items as
+    /// skipped (they stay in place); `false` keeps them planned ("sort anyway").
+    pub fn resolve_path_warning(&mut self, ignore: bool) {
+        self.path_warning_acknowledged = true;
+        if ignore {
+            for item in &mut self.items {
+                if item.path_protected && item.resolution != Resolution::Skip {
+                    item.resolution = Resolution::Skip;
+                    item.final_target = None;
+                    item.skip_reason = Some(PlanSkipReason::PathProtected);
+                }
+            }
+        }
     }
 
     /// Resolves one pending conflict or all pending conflicts (`apply_to_all`).
@@ -375,6 +420,7 @@ fn plan_items_from_scan(scan: &ScanResult, settings: &FolderSettings) -> Vec<Pla
                 conflict: None,
                 resolution: Resolution::Pending,
                 skip_reason: None,
+                path_protected: false,
                 size: entry.size,
                 date_source_used: entry.date_source_used,
                 date_fallback: entry.date_fallback,
@@ -385,13 +431,34 @@ fn plan_items_from_scan(scan: &ScanResult, settings: &FolderSettings) -> Vec<Pla
 }
 
 /// Scans `parent` and builds a deterministic sort plan with conflict resolution.
+///
+/// The current process `PATH` is checked after scanning: direct children that
+/// are, or contain, PATH entries are flagged (`PlanItem::path_protected`) and
+/// require an explicit decision via `SortPlan::resolve_path_warning` before
+/// execution.
 pub fn build_plan(
     parent: &Path,
     settings: &FolderSettings,
     guard: &PathGuard,
 ) -> Result<SortPlan, CoreError> {
+    let path_entries = current_path_entries();
+    build_plan_with_path_entries(parent, settings, guard, &path_entries)
+}
+
+pub(crate) fn build_plan_with_path_entries(
+    parent: &Path,
+    settings: &FolderSettings,
+    guard: &PathGuard,
+    path_entries: &[PathBuf],
+) -> Result<SortPlan, CoreError> {
     let scan = scan_parent(parent, settings, guard)?;
+    let protected_children = path_protected_children(&scan.parent, path_entries);
     let mut items = plan_items_from_scan(&scan, settings);
+    for item in &mut items {
+        item.path_protected = protected_children
+            .iter()
+            .any(|protected| same_path(protected, &item.source));
+    }
     let mut reserved = reserved_targets(&items);
 
     for item in &mut items {
@@ -431,6 +498,7 @@ pub fn build_plan(
         items,
         skipped: scan.skipped,
         scan_total: scan.total_seen,
+        path_warning_acknowledged: false,
     })
 }
 
@@ -663,6 +731,71 @@ mod tests {
             "unexpected target: {:?}",
             txt_item.final_target
         );
+    }
+
+    #[test]
+    fn path_entries_protect_direct_children_and_require_decision() {
+        let (_base, parent, guard) = setup();
+        write_file(&parent.join("tool.exe"), b"exe");
+        write_file(&parent.join("doc.txt"), b"doc");
+        fs::create_dir_all(parent.join("bin").join("sub")).expect("mkdir bin");
+        fs::create_dir_all(parent.join("docs")).expect("mkdir docs");
+
+        let settings = FolderSettings::new(&parent);
+        let path_entries = vec![parent.join("bin").join("sub")];
+        let plan =
+            build_plan_with_path_entries(&parent, &settings, &guard, &path_entries).expect("plan");
+
+        assert!(item(&plan, "bin").path_protected);
+        assert!(!item(&plan, "tool.exe").path_protected);
+        assert!(!item(&plan, "docs").path_protected);
+        assert!(plan.has_pending_path_warning());
+        let names: Vec<&str> = plan
+            .path_warning_items()
+            .iter()
+            .map(|warning| warning.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["bin"]);
+
+        // Ignore: protected folder is skipped, the rest still moves.
+        let mut ignored = plan.clone();
+        ignored.resolve_path_warning(true);
+        assert!(!ignored.has_pending_path_warning());
+        let bin = item(&ignored, "bin");
+        assert_eq!(bin.resolution, Resolution::Skip);
+        assert_eq!(bin.skip_reason, Some(PlanSkipReason::PathProtected));
+        assert!(bin.final_target.is_none());
+        assert_eq!(item(&ignored, "tool.exe").resolution, Resolution::Move);
+        assert_eq!(ignored.summary().to_move, 3);
+
+        // Sort anyway: warning acknowledged, folder stays planned.
+        let mut proceed = plan;
+        proceed.resolve_path_warning(false);
+        assert!(!proceed.has_pending_path_warning());
+        assert_eq!(item(&proceed, "bin").resolution, Resolution::Move);
+        assert_eq!(proceed.summary().to_move, 4);
+    }
+
+    #[test]
+    fn path_equal_to_parent_protects_direct_files_only() {
+        let (_base, parent, guard) = setup();
+        write_file(&parent.join("tool.exe"), b"exe");
+        write_file(&parent.join("note.txt"), b"text");
+        fs::create_dir(parent.join("bin")).expect("mkdir bin");
+
+        let settings = FolderSettings::new(&parent);
+        let plan =
+            build_plan_with_path_entries(&parent, &settings, &guard, std::slice::from_ref(&parent))
+                .expect("plan");
+        assert!(item(&plan, "tool.exe").path_protected);
+        assert!(item(&plan, "note.txt").path_protected);
+        assert!(!item(&plan, "bin").path_protected);
+
+        let mut ignored = plan;
+        ignored.resolve_path_warning(true);
+        assert_eq!(item(&ignored, "tool.exe").resolution, Resolution::Skip);
+        assert_eq!(item(&ignored, "note.txt").resolution, Resolution::Skip);
+        assert_eq!(item(&ignored, "bin").resolution, Resolution::Move);
     }
 
     #[test]

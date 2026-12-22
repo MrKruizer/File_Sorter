@@ -193,6 +193,7 @@ pub fn reason_label(s: &Strings, code: &str) -> String {
         "attachment_undo_failed" => "reason_attachment_undo_failed",
         "cancelled" => "reason_cancelled",
         "skipped" => "reason_skipped",
+        "path_protected" => "skip_path_protected",
         _ => return code.to_owned(),
     };
     s.text(key)
@@ -427,6 +428,7 @@ mod tests {
             "резервная копия не найдена"
         );
         assert_eq!(reason_label(&s, "already_sorted"), "уже отсортировано");
+        assert_eq!(reason_label(&s, "path_protected"), "путь из PATH");
         assert!(reason_label(&s, "backup_restore_failed: disk full").contains("disk full"));
         assert_eq!(reason_label(&s, "custom os error"), "custom os error");
     }

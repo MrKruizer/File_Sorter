@@ -242,7 +242,10 @@ export component AppWindow inherits Window {
     in property <string> t-version;
     in property <string> t-sort-folder;
     in property <string> t-sort-add;
+    in property <string> t-sort-browse;
     in property <string> t-sort-placeholder;
+    in property <string> t-sort-path-ignore;
+    in property <string> t-sort-path-proceed;
     in property <string> t-sort-analyze;
     in property <string> t-sort-cancel;
     in property <string> t-sort-policy;
@@ -347,6 +350,8 @@ export component AppWindow inherits Window {
     in property <string> progress-text;
     in property <string> result-text;
     in property <int> result-kind;
+    in property <bool> has-path-warning: false;
+    in property <string> path-warning-text;
     in property <bool> has-pending-conflict;
     in property <string> conflict-source;
     in property <string> conflict-target;
@@ -426,6 +431,8 @@ export component AppWindow inherits Window {
     callback execute();
     callback cancel();
     callback resolve-conflict(int, bool);
+    callback resolve-path-warning(bool);
+    callback browse-folder();
 
     callback settings-folder-selected(int);
     callback settings-general-selected();
@@ -606,6 +613,15 @@ export component AppWindow inherits Window {
                             }
 
                             SmallButton {
+                                label: root.t-sort-browse;
+                                width: 88px;
+                                active: root.folders-enabled;
+                                clicked => {
+                                    root.browse-folder();
+                                }
+                            }
+
+                            SmallButton {
                                 label: root.t-sort-add;
                                 width: 92px;
                                 active: root.folders-enabled;
@@ -739,6 +755,52 @@ export component AppWindow inherits Window {
                             color: #5D6675;
                             font-size: 12px;
                             overflow: elide;
+                        }
+
+                        // PATH protection warning (after analysis, before execution)
+                        if root.has-path-warning : Rectangle {
+                            horizontal-stretch: 1;
+                            height: 104px;
+                            background: #FFF7ED;
+                            border-radius: 6px;
+                            border-width: 1px;
+                            border-color: #F59E0B;
+
+                            VerticalLayout {
+                                padding: 8px;
+                                spacing: 6px;
+                                alignment: start;
+
+                                Text {
+                                    text: root.path-warning-text;
+                                    color: #B45309;
+                                    font-size: 13px;
+                                    font-weight: 600;
+                                    wrap: word-wrap;
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    alignment: start;
+
+                                    SmallButton {
+                                        label: root.t-sort-path-ignore;
+                                        width: 196px;
+                                        primary: true;
+                                        clicked => {
+                                            root.resolve-path-warning(true);
+                                        }
+                                    }
+
+                                    SmallButton {
+                                        label: root.t-sort-path-proceed;
+                                        width: 176px;
+                                        clicked => {
+                                            root.resolve-path-warning(false);
+                                        }
+                                    }
+                                }
+                            }
                         }
 
                         // Pending conflict panel

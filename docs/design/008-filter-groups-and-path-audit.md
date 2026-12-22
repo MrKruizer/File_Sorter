@@ -44,6 +44,7 @@
 
 - `path_guard::missing_path_entries() -> Vec<PathBuf>` — читает `PATH` процесса (`std::env::split_paths`), чистит пробелы/кавычки, оставляет несуществующие каталоги (любые, не только Program Files), дедуплицирует без учёта регистра на Windows.
 - Чистая функция `missing_path_entries_from(entries)` — для тестов.
+- Проверка PATH перед сортировкой (T-024, см. 009): `path_protected_children(parent, PATH)` + предупреждение в плане с выбором «Игнорировать эти папки» / «Сортировать всё равно»; это дополняет, а не заменяет стартовый аудит отсутствующих каталогов.
 - `journal_view::legacy_and_path_notice(language, operations, missing_paths)`:
   - при наличии старых операций в Program Files — сообщение `legacy_program_files_ops` (`{n}`), тон 3;
   - при наличии отсутствующих каталогов в `PATH` — сообщение `legacy_path_missing` (`{paths}`, первые 3 + «…»), тон 2 (или 3 вместе с legacy-операциями).

@@ -331,6 +331,11 @@ pub fn execute_plan(
             plan.pending_conflicts()
         )));
     }
+    if plan.has_pending_path_warning() {
+        return Err(CoreError::InvalidInput(
+            "plan has an unresolved PATH warning".to_owned(),
+        ));
+    }
     let journal = Journal::new(paths);
     let mut op = OperationRecord::new(
         journal.new_operation_id(),
@@ -660,6 +665,35 @@ mod tests {
             fx.parent.join("b.txt").exists(),
             "second item was not moved"
         );
+    }
+
+    #[test]
+    fn unresolved_path_warning_blocks_execution() {
+        let fx = setup();
+        let file = fx.parent.join("tool.exe");
+        write_file(&file, b"exe");
+        set_mtime(&file, 1_600_000_000);
+        let sub = fx.parent.join("bin");
+        fs::create_dir(&sub).expect("mkdir");
+        write_file(&sub.join("inner.txt"), b"x");
+
+        let settings = FolderSettings::new(&fx.parent);
+        let entries = vec![sub.clone()];
+        let mut plan =
+            crate::plan::build_plan_with_path_entries(&fx.parent, &settings, &fx.guard, &entries)
+                .expect("plan");
+        assert!(plan.has_pending_path_warning());
+        let err = execute_plan(&plan, &fx.paths, &AtomicBool::new(false), &mut |_| {})
+            .expect_err("must be blocked until the warning is resolved");
+        assert!(matches!(err, CoreError::InvalidInput(_)));
+        assert!(file.exists());
+
+        plan.resolve_path_warning(true);
+        let op =
+            execute_plan(&plan, &fx.paths, &AtomicBool::new(false), &mut |_| {}).expect("execute");
+        assert_eq!(op.status, OperationStatus::Completed);
+        assert!(sub.exists(), "protected PATH folder must stay in place");
+        assert!(!file.exists(), "unprotected file was moved");
     }
 
     #[test]

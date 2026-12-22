@@ -23,6 +23,7 @@ use sorter_core::plan::{
 use sorter_core::scan::{EntryKind, SkipReason};
 use sorter_core::undo::{program_files_operations, undo_block_reason, undo_operation};
 
+use crate::folder_picker::{pick_folder, PickFolderOutcome};
 use crate::i18n::{apply_language, policy_labels, Language, Strings};
 use crate::journal_view::{
     format_timestamp, format_undo_result, item_status, legacy_and_path_notice,
@@ -308,6 +309,22 @@ impl Controller {
         app.on_resolve_conflict(move |choice, apply_all| {
             if let Some(app) = weak.upgrade() {
                 ctrl.resolve_conflict(&app, choice, apply_all);
+            }
+        });
+
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        app.on_resolve_path_warning(move |ignore| {
+            if let Some(app) = weak.upgrade() {
+                ctrl.resolve_path_warning(&app, ignore);
+            }
+        });
+
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        app.on_browse_folder(move || {
+            if let Some(app) = weak.upgrade() {
+                ctrl.browse_folder(&app);
             }
         });
 
@@ -793,6 +810,56 @@ impl Controller {
             }
         }
         self.refresh(app);
+    }
+
+    fn resolve_path_warning(&self, app: &AppWindow, ignore: bool) {
+        {
+            let mut state = self.state.borrow_mut();
+            if state.job.is_some() {
+                return;
+            }
+            let Some(plan) = state.plan.clone() else {
+                return;
+            };
+            let mut updated = (*plan).clone();
+            updated.resolve_path_warning(ignore);
+            state.plan = Some(Arc::new(updated));
+            state.result = None;
+        }
+        self.refresh(app);
+    }
+
+    fn browse_folder(&self, app: &AppWindow) {
+        let (title, initial) = {
+            let state = self.state.borrow();
+            if state.job.is_some() {
+                return;
+            }
+            let s = Strings::load(state.language);
+            let typed = app.get_new_folder_path();
+            let typed_path = normalize_path(Path::new(typed.trim()));
+            let initial = if !typed.trim().is_empty() && typed_path.is_dir() {
+                Some(typed_path)
+            } else {
+                state.selected.clone().filter(|path| path.is_dir())
+            };
+            (s.text("browse_folder_title"), initial)
+        };
+        match pick_folder(&title, initial.as_deref()) {
+            PickFolderOutcome::Selected(path) => {
+                let text = path.to_string_lossy().into_owned();
+                app.set_new_folder_path(SharedString::from(text));
+            }
+            PickFolderOutcome::Cancelled => {}
+            PickFolderOutcome::Unavailable(message) => {
+                {
+                    let mut state = self.state.borrow_mut();
+                    let s = Strings::load(state.language);
+                    state.result = Some((s.format("error_pick_folder", &[("msg", &message)]), 2));
+                }
+                self.refresh(app);
+            }
+        }
     }
 
     // ----- Settings tab -------------------------------------------------
@@ -1777,6 +1844,7 @@ fn plan_skip_label(s: &Strings, reason: Option<PlanSkipReason>) -> String {
         Some(PlanSkipReason::AlreadySorted) => "skip_already_sorted",
         Some(PlanSkipReason::ConflictSkipped) => "skip_conflict_skipped",
         Some(PlanSkipReason::RenameExhausted) => "skip_rename_exhausted",
+        Some(PlanSkipReason::PathProtected) => "skip_path_protected",
         None => "skip_conflict_skipped",
     };
     s.text(key)
@@ -1801,6 +1869,7 @@ struct PlanView {
     rows: Vec<PlanRow>,
     summary: PlanSummary,
     pending: Option<(String, String)>,
+    path_warning: Option<String>,
     total_rows: usize,
 }
 
@@ -1821,7 +1890,7 @@ fn build_plan_view(plan: &SortPlan, language: Language, s: &Strings) -> PlanView
         }
         .folder_name(plan.folder_language)
         .to_owned();
-        let (status, tone) = match item.resolution {
+        let (mut status, mut tone) = match item.resolution {
             Resolution::Move => (s.text("plan_move"), 0),
             Resolution::Rename => (s.text("plan_rename"), 0),
             Resolution::Overwrite => (s.text("plan_overwrite"), 2),
@@ -1835,6 +1904,10 @@ fn build_plan_view(plan: &SortPlan, language: Language, s: &Strings) -> PlanView
             ),
             Resolution::Pending => (s.text("plan_conflict"), 2),
         };
+        if item.path_protected && item.resolution != Resolution::Skip {
+            status = format!("{status} (PATH)");
+            tone = 2;
+        }
         let date = match language {
             Language::Ru => item.date.format("%d.%m.%Y").to_string(),
             Language::En => item.date.format("%Y-%m-%d").to_string(),
@@ -1875,10 +1948,32 @@ fn build_plan_view(plan: &SortPlan, language: Language, s: &Strings) -> PlanView
         .find(|item| item.resolution == Resolution::Pending)
         .map(|item| (item.name.clone(), relative_path(&plan.parent, &item.target)));
 
+    let path_warning = {
+        let warning_items = plan.path_warning_items();
+        if warning_items.is_empty() {
+            None
+        } else {
+            let mut names: Vec<String> = Vec::new();
+            for item in &warning_items {
+                if !names.contains(&item.name) {
+                    names.push(item.name.clone());
+                }
+            }
+            let total = names.len();
+            names.truncate(5);
+            let mut list = names.join(", ");
+            if total > 5 {
+                list.push_str(", …");
+            }
+            Some(s.format("plan_path_warning", &[("names", &list)]))
+        }
+    };
+
     PlanView {
         rows,
         summary,
         pending,
+        path_warning,
         total_rows,
     }
 }
@@ -2013,12 +2108,22 @@ fn refresh_all(app: &AppWindow, state: &AppState) {
         .plan
         .as_ref()
         .map(|plan| build_plan_view(plan, state.language, &s));
-    let (rows, summary, pending, total_rows, has_plan) = match plan_view {
-        Some(view) => (view.rows, view.summary, view.pending, view.total_rows, true),
-        None => (Vec::new(), PlanSummary::default(), None, 0, false),
+    let (rows, summary, pending, path_warning, total_rows, has_plan) = match plan_view {
+        Some(view) => (
+            view.rows,
+            view.summary,
+            view.pending,
+            view.path_warning,
+            view.total_rows,
+            true,
+        ),
+        None => (Vec::new(), PlanSummary::default(), None, None, 0, false),
     };
     let shown = rows.len();
     let pending_conflict = pending.is_some();
+    let pending_path_warning = path_warning.is_some();
+    app.set_has_path_warning(pending_path_warning);
+    app.set_path_warning_text(SharedString::from(path_warning.unwrap_or_default()));
     app.set_plan_rows(ModelRc::new(VecModel::from(rows)));
     app.set_plan_note(SharedString::from(if shown < total_rows {
         format!("{}: {} / {}", s.get("sort_shown"), shown, total_rows)
@@ -2077,7 +2182,12 @@ fn refresh_all(app: &AppWindow, state: &AppState) {
     app.set_analyze_label(SharedString::from(analyze_label));
     app.set_can_analyze(!busy && guard_ok);
     app.set_can_execute(
-        !busy && guard_ok && has_plan && summary.conflicts_pending == 0 && summary.to_move > 0,
+        !busy
+            && guard_ok
+            && has_plan
+            && summary.conflicts_pending == 0
+            && !pending_path_warning
+            && summary.to_move > 0,
     );
 
     let progress = if busy && state.progress_total > 0 {

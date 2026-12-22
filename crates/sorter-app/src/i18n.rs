@@ -131,6 +131,9 @@ pub fn apply_language(app: &AppWindow, language: Language) {
 
     app.set_t_sort_folder(s.get("sort_folder").into());
     app.set_t_sort_add(s.get("sort_add").into());
+    app.set_t_sort_browse(s.get("sort_browse").into());
+    app.set_t_sort_path_ignore(s.get("plan_path_ignore").into());
+    app.set_t_sort_path_proceed(s.get("plan_path_proceed").into());
     app.set_t_sort_placeholder(s.get("sort_placeholder").into());
     app.set_t_sort_analyze(s.get("sort_analyze").into());
     app.set_t_sort_cancel(s.get("sort_cancel").into());

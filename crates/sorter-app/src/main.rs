@@ -3,6 +3,7 @@
 slint::include_modules!();
 
 mod controller;
+mod folder_picker;
 mod i18n;
 mod journal_view;
 mod settings_form;

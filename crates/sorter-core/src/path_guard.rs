@@ -1,3 +1,4 @@
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::paths::normalize_path;
@@ -254,16 +255,97 @@ pub fn is_program_files(path: &Path) -> bool {
     }
 }
 
+/// Clean PATH entries of the current process: trimmed, unquoted, non-empty,
+/// deduplicated (case-insensitively on Windows). Existence is not checked.
+pub fn current_path_entries() -> Vec<PathBuf> {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return Vec::new();
+    };
+    path_entries_from(std::env::split_paths(&path_var))
+}
+
+/// Pure helper for cleaning raw PATH entries (see [`current_path_entries`]).
+pub fn path_entries_from<I>(entries: I) -> Vec<PathBuf>
+where
+    I: IntoIterator<Item = PathBuf>,
+{
+    let mut cleaned: Vec<PathBuf> = Vec::new();
+    for raw in entries {
+        let text = raw.to_string_lossy();
+        let trimmed = text.trim().trim_matches('"').trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let entry = PathBuf::from(trimmed);
+        if cleaned
+            .iter()
+            .any(|existing| same_or_case(existing, &entry))
+        {
+            continue;
+        }
+        cleaned.push(entry);
+    }
+    cleaned
+}
+
+/// Direct children of `parent` that must not be moved because they are, or
+/// contain, entries from `PATH`.
+///
+/// - A `PATH` entry strictly inside `parent` protects the direct child of
+///   `parent` that contains it: sorting `C:\Tools` with `C:\Tools\bin\sub` in
+///   `PATH` protects `C:\Tools\bin`, while the rest of `C:\Tools` is sortable.
+/// - A `PATH` entry equal to `parent` protects all direct files of `parent`
+///   (they are looked up by name via `PATH`); subfolders remain sortable unless
+///   they are/contain another `PATH` entry.
+/// - Entries outside `parent` or ancestors of `parent` do not affect sorting
+///   of direct children of `parent`.
+pub fn path_protected_children(parent: &Path, path_entries: &[PathBuf]) -> Vec<PathBuf> {
+    let parent = normalize_path(parent);
+    let parent_components: Vec<String> = parent.components().map(normalized_component).collect();
+    let mut protected: Vec<PathBuf> = Vec::new();
+    for raw in path_entries {
+        let text = raw.to_string_lossy();
+        let trimmed = text.trim().trim_matches('"').trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let entry = normalize_path(Path::new(trimmed));
+        let entry_components: Vec<String> = entry.components().map(normalized_component).collect();
+        if entry_components == parent_components {
+            if let Ok(read_dir) = fs::read_dir(&parent) {
+                for child in read_dir.flatten() {
+                    if child.path().is_file() {
+                        push_protected(&mut protected, child.path());
+                    }
+                }
+            }
+            continue;
+        }
+        if entry_components.len() > parent_components.len()
+            && entry_components[..parent_components.len()] == parent_components[..]
+        {
+            if let Some(component) = entry.components().nth(parent_components.len()) {
+                let child = parent.join(component.as_os_str());
+                push_protected(&mut protected, child);
+            }
+        }
+    }
+    protected
+}
+
+fn push_protected(protected: &mut Vec<PathBuf>, path: PathBuf) {
+    if !protected.iter().any(|existing| same_path(existing, &path)) {
+        protected.push(path);
+    }
+}
+
 /// Missing directories in the current `PATH` (any location, not only Program Files).
 ///
 /// A previous Sorter version could have moved files/folders that were listed in
 /// `PATH`; missing PATH directories are reported in the UI as a warning. The
 /// environment is never modified.
 pub fn missing_path_entries() -> Vec<PathBuf> {
-    let Some(path_var) = std::env::var_os("PATH") else {
-        return Vec::new();
-    };
-    missing_path_entries_from(std::env::split_paths(&path_var))
+    missing_path_entries_from(current_path_entries())
 }
 
 /// Pure helper for [`missing_path_entries`].
@@ -275,26 +357,10 @@ pub fn missing_path_entries_from<I>(entries: I) -> Vec<PathBuf>
 where
     I: IntoIterator<Item = PathBuf>,
 {
-    let mut missing: Vec<PathBuf> = Vec::new();
-    for raw in entries {
-        let text = raw.to_string_lossy();
-        let trimmed = text.trim().trim_matches('"').trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let entry = PathBuf::from(trimmed);
-        if entry.is_dir() {
-            continue;
-        }
-        if missing
-            .iter()
-            .any(|existing| same_or_case(existing, &entry))
-        {
-            continue;
-        }
-        missing.push(entry);
-    }
-    missing
+    path_entries_from(entries)
+        .into_iter()
+        .filter(|entry| !entry.is_dir())
+        .collect()
 }
 
 fn same_or_case(a: &Path, b: &Path) -> bool {
@@ -327,7 +393,8 @@ fn normalized_component(component: std::path::Component<'_>) -> String {
     }
 }
 
-fn same_path(a: &Path, b: &Path) -> bool {
+/// Compares two paths component-wise (case-insensitive on Windows).
+pub fn same_path(a: &Path, b: &Path) -> bool {
     let a: Vec<String> = a.components().map(normalized_component).collect();
     let b: Vec<String> = b.components().map(normalized_component).collect();
     a == b
@@ -463,6 +530,61 @@ mod tests {
             .check(&recycle)
             .expect_err("Recycle Bin must be blocked");
         assert_eq!(block.kind, PathBlockKind::SystemName);
+    }
+
+    #[test]
+    fn protected_children_cover_nested_and_equal_path_entries() {
+        let base = tempfile::tempdir().expect("tempdir");
+        let parent = base.path().join("Tools");
+        fs::create_dir_all(parent.join("bin").join("sub")).expect("mkdir");
+        fs::create_dir_all(parent.join("docs")).expect("mkdir");
+        fs::write(parent.join("tool.exe"), b"x").expect("write");
+        fs::write(parent.join("readme.txt"), b"x").expect("write");
+
+        // Nested PATH entries protect the first direct child below parent.
+        let protected = path_protected_children(
+            &parent,
+            &[
+                parent.join("bin").join("sub"),
+                parent.join("bin"),
+                parent.join("docs"),
+            ],
+        );
+        assert_eq!(protected.len(), 2, "{protected:?}");
+        assert!(protected
+            .iter()
+            .any(|path| same_path(path, &parent.join("bin"))));
+        assert!(protected
+            .iter()
+            .any(|path| same_path(path, &parent.join("docs"))));
+        assert!(!protected
+            .iter()
+            .any(|path| same_path(path, &parent.join("tool.exe"))));
+
+        // A direct file entry protects that file.
+        let protected = path_protected_children(&parent, &[parent.join("tool.exe")]);
+        assert_eq!(protected.len(), 1);
+        assert!(same_path(&protected[0], &parent.join("tool.exe")));
+
+        // PATH == parent protects direct files, not folders.
+        let protected = path_protected_children(&parent, std::slice::from_ref(&parent));
+        assert!(protected
+            .iter()
+            .any(|path| same_path(path, &parent.join("tool.exe"))));
+        assert!(protected
+            .iter()
+            .any(|path| same_path(path, &parent.join("readme.txt"))));
+        assert!(!protected
+            .iter()
+            .any(|path| same_path(path, &parent.join("bin"))));
+        assert!(!protected
+            .iter()
+            .any(|path| same_path(path, &parent.join("docs"))));
+
+        // Ancestor and unrelated entries do not affect parent's children.
+        let unrelated = base.path().join("Elsewhere").join("bin");
+        let protected = path_protected_children(&parent, &[base.path().to_path_buf(), unrelated]);
+        assert!(protected.is_empty());
     }
 
     #[test]

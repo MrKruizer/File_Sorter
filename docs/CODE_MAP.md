@@ -21,17 +21,18 @@ crates/
       config.rs             # AppConfig v2, FolderSettings (groups/globs, миграция v1), load/save/validate
       classify.rs           # FileType, 479 расширений, overrides
       date_source.rs        # modified/created/accessed/EXIF
-      path_guard.rs         # запрет системных путей, Program Files всегда запрещён, is_program_files, missing_path_entries (весь PATH)
+      path_guard.rs         # запрет системных путей, Program Files всегда запрещён, is_program_files, missing_path_entries, path_protected_children
       temp_pair.rs          # связывание временных файлов
       scan.rs               # сканер: фильтры группы+шаблоны (OR, exclude приоритетнее), include-промах → Other
-      plan.rs               # SortPlan, конфликты, ask-resolve
+      plan.rs               # SortPlan, конфликты, ask-resolve, path_protected + resolve_path_warning
       journal.rs            # OperationRecord, recovery
       execute.rs            # выполнение плана, backup, прогресс
       undo.rs               # безопасный откат, undo_block_reason, program_files_operations
   sorter-app/               # Slint-приложение
     ui/app.slint            # окно, 5 вкладок: «Сортировка», «Настройки», «Журнал»; «Обзор»/«Поиск» — заглушки
     src/main.rs             # точка входа
-    src/controller.rs       # AppState, потоки, Timer, команды UI (включая группы фильтров), диалог подтверждения
+    src/controller.rs       # AppState, потоки, Timer, команды UI (фильтры, PATH-предупреждение, выбор папки), диалог подтверждения
+    src/folder_picker.rs    # нативный выбор папки: SHBrowseForFolderW (Windows) / zenity,kdialog (Linux)
     src/i18n.rs             # RU/EN словари, тест паритета
     src/journal_view.rs     # форматирование журнала: статусы, счётчики, причины, итог отката, предупреждения Program Files/PATH (+ тесты)
     src/settings_form.rs    # разбор/канонизация шаблонов (`.txt` → `*.txt`, дедупликация), чисел, проверка языка имён (+ тесты)
@@ -59,6 +60,8 @@ UI (Slint callbacks)
 - Откат: `undo_operation` идёт в обратном порядке и проверяет `target_missing`, `source_exists`, `type_changed`, `modified_after_move` (размер, mtime, SHA-256); `undo_block_reason` заранее отвечает, можно ли откатывать операцию. `program_files_operations` находит старые операции в Program Files, которые ещё можно откатить (откат разрешён для восстановления файлов).
 - Фильтры: `scan::filter_decision` — исключение (`exclude_groups`/`exclude_globs`) важнее включения; включение — OR выбранных групп типов (`include_groups`) и ручных шаблонов (`include_globs`, `.txt` = `*.txt`); не прошедшие получают `FileType::Other` → `<дата>/Прочее`; временные файлы следуют за постоянным; вложенные папки группами не фильтруются и в «Прочее» не переносятся. `config::normalize_glob_list`/`normalize_group_list` удаляют повторы, `AppConfig::normalize` мигрирует v1→v2.
 - Program Files и PATH: `PathGuard::check` безусловно блокирует Program Files / Program Files (x86) / ProgramW6432; `missing_path_entries` (при старте) ищет любые отсутствующие каталоги `PATH`; `PATH` и реестр не изменяются, при старте и в «Журнале» показывается предупреждение (о старых операциях в Program Files и отсутствующих каталогах `PATH`) с предложением откатить старые операции.
+- Защита PATH в плане: `build_plan` вызывает `path_protected_children(parent, current_path_entries())`; прямые дети `parent\X` (или прямые файлы при `PATH == parent`) получают `PlanItem::path_protected`. `SortPlan::resolve_path_warning(true)` помечает их `Skip`/`PathProtected`, `false` — принимает риск; до решения `has_pending_path_warning()` блокирует `execute_plan` и кнопку «Выполнить». UI: панель предупреждения с кнопками «Игнорировать эти папки» / «Сортировать всё равно».
+- Выбор папки: кнопка «Обзор…» → `folder_picker::pick_folder` (Windows: `SHBrowseForFolderW` через `windows-sys`; Linux: `zenity`/`kdialog`); выбранный путь записывается в `new-folder-path`, добавление — кнопкой «Добавить».
 - Настройки: изменения сразу применяются к `config.json` в памяти; текстовые поля (шаблоны, лимиты) сохраняются с задержкой 400 мс после последнего ввода, при закрытии окна/смене папки/вкладки изменения сбрасываются на диск принудительно. Невалидный ввод показывает ошибку и откатывает поле к последнему сохранённому значению.
 - При старте `Journal::recover_running()` сверяет незавершённые операции с файловой системой.
 
@@ -69,6 +72,7 @@ UI (Slint callbacks)
 - Системные каталоги блокируются в ядре; Program Files и Program Files (x86) запрещены всегда, без переопределения из UI или конфига. Старые операции в Program Files можно только откатить (вернуть файлы).
 - `PATH` и реестр приложение не изменяет; отсутствующие каталоги `PATH` (в любом месте) — только предупреждение.
 - Базовая настройка папки включает все группы фильтров (`include_groups` = 16 типов); фильтры-группы и ручные шаблоны объединяются, повторы не дублируются.
+- План с неразрешённым PATH-предупреждением не выполняется; «Игнорировать» оставляет защищённые папки/файлы на месте, «Сортировать всё равно» — осознанное подтверждение пользователя.
 - Временные файлы следуют за постоянным; сироты пропускаются.
 - Папки с именем ровно из 4 цифр (`YYYY`) считаются контейнерами дат и не перемещаются.
 - Тесты файловых операций — только во временных каталогах.
