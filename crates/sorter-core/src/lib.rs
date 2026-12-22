@@ -15,6 +15,7 @@ pub mod path_guard;
 pub mod paths;
 pub mod plan;
 pub mod scan;
+pub mod search;
 pub mod temp_pair;
 pub mod undo;
 

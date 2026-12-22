@@ -29,6 +29,13 @@ crates/
       execute.rs            # выполнение плана, backup, прогресс
       undo.rs               # безопасный откат, undo_block_reason, program_files_operations
       overview.rs           # обзор датированной структуры: scan_overview, load_day, type_counts, newest_day*
+      search/
+        mod.rs              # публичные модули поиска (extract, index, query)
+        extract.rs          # кодировки (UTF-8/UTF-16/CP1251), TXT/код/CSV, PDF, DOCX/XLSX/PPTX, лимиты
+        index.rs            # SearchIndex: SQLite FTS5 в <data>/indexes, инкрементальная индексация, отмена, remap_relocated
+        query.rs            # SearchQuery/SearchResults: имя/содержимое/оба, И/ИЛИ, regex, регистр, фильтры, FTS/on-the-fly
+  sorter-core/examples/
+    search_bench.rs         # синтетический бенчмарк поиска на 10 000 файлов (target/test-tmp, самоочистка)
   sorter-app/               # Slint-приложение
     ui/app.slint            # окно, 5 вкладок: «Сортировка», «Обзор», «Настройки», «Журнал»; «Поиск» — заглушка
     src/main.rs             # точка входа
@@ -64,6 +71,7 @@ UI (Slint callbacks)
 - Выполнение: `execute_plan` пишет журнал до каждого перемещения (`moving` → действие → `moved`), делает backup вытесненной цели при `overwrite`, поддерживает отмену.
 - Откат: `undo_operation` идёт в обратном порядке и проверяет `target_missing`, `source_exists`, `type_changed`, `modified_after_move` (размер, mtime, SHA-256); `undo_block_reason` заранее отвечает, можно ли откатывать операцию. `program_files_operations` находит старые операции в Program Files, которые ещё можно откатить (откат разрешён для восстановления файлов).
 - Фильтры: `scan::filter_decision` — исключение (`exclude_groups`/`exclude_globs`) важнее включения; включение — OR выбранных групп типов (`include_groups`) и ручных шаблонов (`include_globs`, `.txt` = `*.txt`); не прошедшие получают `FileType::Other` → `<дата>/Прочее`; временные файлы следуют за постоянным; вложенные папки группами не фильтруются и в «Прочее» не переносятся. `config::normalize_glob_list`/`normalize_group_list` удаляют повторы, `AppConfig::normalize` мигрирует v1→v2.
+- Поиск (T-011, ядро): `search::index::SearchIndex::open(data_paths, root)` открывает/создаёт `<data>/indexes/<hash>.sqlite` (FTS5, WAL; повреждённый файл пересоздаётся); `reindex(IndexOptions, cancel, progress)` обходит папку рекурсивно (без симлинков/скрытых/системных и без каталога данных Sorter), переизвлекает только новые/изменённые файлы, пишет батчами по 100, после полного скана удаляет исчезнувшие; `search(query, cancel, progress)` — имя в Rust, обычный текст через FTS5 (`content : (...)` / `{content ocr_text} : (...)`), regex/регистр по содержимому — on-the-fly с `extract_text`, прогрессом и отменой. `search::extract` — кодировки BOM/UTF-8/UTF-16/CP1251/chardetng и извлечение TXT/кода/CSV/PDF/DOCX/XLSX/PPTX с лимитами; `search::query` — `SearchQuery`, `SearchHit`, `MatchRange`, фильтры и лимит. Вкладка «Поиск» (UI) — T-012.
 - Program Files и PATH: `PathGuard::check` безусловно блокирует Program Files / Program Files (x86) / ProgramW6432; `missing_path_entries` (при старте) ищет любые отсутствующие каталоги `PATH`; `PATH` и реестр не изменяются, при старте и в «Журнале» показывается предупреждение (о старых операциях в Program Files и отсутствующих каталогах `PATH`) с предложением откатить старые операции.
 - Защита PATH в плане: `build_plan` вызывает `path_protected_children(parent, current_path_entries())`; прямые дети `parent\X` (или прямые файлы при `PATH == parent`) получают `PlanItem::path_protected`. `SortPlan::resolve_path_warning(true)` помечает их `Skip`/`PathProtected`, `false` — принимает риск; до решения `has_pending_path_warning()` блокирует `execute_plan` и кнопку «Выполнить». UI: панель предупреждения с кнопками «Игнорировать эти папки» / «Сортировать всё равно».
 - Выбор папки: кнопка «Обзор…» → `folder_picker::pick_folder` (Windows: `SHBrowseForFolderW` через `windows-sys`; Linux: `zenity`/`kdialog`); выбранный путь записывается в `new-folder-path`, добавление — кнопкой «Добавить».
@@ -81,6 +89,7 @@ UI (Slint callbacks)
 - Временные файлы следуют за постоянным; сироты пропускаются.
 - Папки с именем ровно из 4 цифр (`YYYY`) считаются контейнерами дат и не перемещаются.
 - «Обзор» — только чтение: не изменяет, не перемещает и не удаляет файлы; сканирует только датированные подпапки родительской папки, симлинки пропускает.
+- Индекс поиска только читает пользовательские файлы, хранится в каталоге данных приложения (`indexes/`), не индексирует сам каталог данных Sorter и не пишет текст файлов/запросы в логи.
 - Тесты файловых операций — только во временных каталогах.
 
 ## Сборка и тесты

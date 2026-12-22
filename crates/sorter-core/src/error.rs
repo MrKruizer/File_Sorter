@@ -31,4 +31,7 @@ pub enum CoreError {
 
     #[error("unsupported operation: {0}")]
     Unsupported(String),
+
+    #[error("search index error: {0}")]
+    Search(String),
 }

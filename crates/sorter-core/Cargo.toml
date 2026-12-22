@@ -16,6 +16,15 @@ serde_json = "1"
 sha2 = "0.10"
 thiserror = "2"
 uuid = { version = "1", features = ["v4"] }
+# Search index and text extraction (T-011). Versions are pinned for the
+# Win7 legacy build (Rust 1.77); see docs/design/011-search-index.md.
+rusqlite = { version = "=0.31.0", features = ["bundled"] }
+regex = "=1.13.2"
+encoding_rs = "=0.8.35"
+chardetng = "=1.0.0"
+quick-xml = { version = "=0.39.4", default-features = false }
+zip = { version = "=2.2.2", default-features = false, features = ["deflate"] }
+pdf-extract = "=0.7.12"
 
 [dev-dependencies]
 filetime = "0.2"
