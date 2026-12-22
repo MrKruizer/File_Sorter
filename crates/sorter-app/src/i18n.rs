@@ -155,6 +155,25 @@ pub fn apply_language(app: &AppWindow, language: Language) {
     app.set_t_sort_apply_all(s.get("sort_apply_all").into());
     app.set_policy_items(ModelRc::new(VecModel::from(policy_labels(language))));
 
+    // Overview tab (static labels).
+    app.set_t_overview_refresh(s.get("overview_refresh").into());
+    app.set_t_overview_open_folder(s.get("overview_open_folder").into());
+    app.set_t_overview_tree_title(s.get("overview_tree_title").into());
+    app.set_t_overview_tree_hint(s.get("overview_tree_hint").into());
+    app.set_t_overview_select_day(s.get("overview_select_day").into());
+    app.set_t_overview_open(s.get("overview_open").into());
+    app.set_t_overview_reveal(s.get("overview_reveal").into());
+    app.set_t_overview_copy(s.get("overview_copy_path").into());
+    app.set_t_overview_col_name(s.get("overview_col_name").into());
+    app.set_t_overview_col_type(s.get("overview_col_type").into());
+    app.set_t_overview_col_size(s.get("overview_col_size").into());
+    app.set_t_overview_col_modified(s.get("overview_col_modified").into());
+    app.set_t_overview_load_more(s.get("overview_load_more").into());
+    app.set_t_overview_go_sort(s.get("overview_go_sort").into());
+    app.set_t_overview_no_folders(s.get("overview_no_folders").into());
+    app.set_t_overview_empty(s.get("overview_empty").into());
+    app.set_t_overview_loading(s.get("overview_loading").into());
+
     // Settings tab (static labels).
     app.set_t_settings_folders_title(s.get("settings_folders_title").into());
     app.set_t_settings_general(s.get("settings_general").into());

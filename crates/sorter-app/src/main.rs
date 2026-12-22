@@ -6,7 +6,9 @@ mod controller;
 mod folder_picker;
 mod i18n;
 mod journal_view;
+mod overview_view;
 mod settings_form;
+mod shell;
 
 use controller::Controller;
 use std::rc::Rc;

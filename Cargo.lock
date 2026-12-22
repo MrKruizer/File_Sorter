@@ -4202,6 +4202,8 @@ dependencies = [
 name = "sorter-app"
 version = "0.1.0"
 dependencies = [
+ "arboard",
+ "chrono",
  "serde_json",
  "slint",
  "slint-build",

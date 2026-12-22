@@ -32,6 +32,29 @@ struct FilterGroupChip {
     selected: bool,
 }
 
+struct OverviewTreeRow {
+    label: string,
+    count: string,
+    size: string,
+    depth: int,
+    expanded: bool,
+    selected: bool,
+    kind: int,
+}
+
+struct OverviewChip {
+    label: string,
+    width: int,
+}
+
+struct OverviewDayRow {
+    name: string,
+    kind: string,
+    size: string,
+    modified: string,
+    tone: int,
+}
+
 component TabButton inherits Rectangle {
     in property <string> label;
     in property <bool> selected;
@@ -265,6 +288,25 @@ export component AppWindow inherits Window {
     in property <string> t-sort-overwrite;
     in property <string> t-sort-apply-all;
 
+    // Overview tab i18n
+    in property <string> t-overview-refresh;
+    in property <string> t-overview-open-folder;
+    in property <string> t-overview-tree-title;
+    in property <string> t-overview-tree-hint;
+    in property <string> t-overview-select-day;
+    in property <string> t-overview-open;
+    in property <string> t-overview-reveal;
+    in property <string> t-overview-copy;
+    in property <string> t-overview-col-name;
+    in property <string> t-overview-col-type;
+    in property <string> t-overview-col-size;
+    in property <string> t-overview-col-modified;
+    in property <string> t-overview-load-more;
+    in property <string> t-overview-go-sort;
+    in property <string> t-overview-no-folders;
+    in property <string> t-overview-empty;
+    in property <string> t-overview-loading;
+
     // Settings tab i18n
     in property <string> t-settings-folders-title;
     in property <string> t-settings-general;
@@ -358,6 +400,32 @@ export component AppWindow inherits Window {
     in property <string> conflict-message;
     in-out property <bool> apply-to-all: false;
 
+    // Overview state
+    in property <bool> overview-loading: false;
+    in property <bool> overview-can-refresh: false;
+    in property <bool> overview-has-folders: false;
+    in property <bool> overview-has-tree: false;
+    in property <bool> overview-is-empty: false;
+    in property <bool> overview-has-error: false;
+    in property <bool> overview-has-day: false;
+    in property <bool> overview-has-selected: false;
+    in property <bool> overview-has-more: false;
+    in property <string> overview-status-text;
+    in property <string> overview-stats-text;
+    in property <string> overview-error-text;
+    in property <string> overview-day-empty-text;
+    in property <string> overview-day-totals-text;
+    in property <string> overview-note-text;
+    in property <string> overview-result-text;
+    in property <int> overview-result-kind: 0;
+    in property <[OverviewTreeRow]> overview-tree-rows;
+    in property <[string]> overview-crumbs;
+    in property <[OverviewChip]> overview-type-chips;
+    in property <int> overview-type-filter: 0;
+    in property <length> overview-chips-width: 0px;
+    in property <[OverviewDayRow]> overview-day-rows;
+    in property <int> overview-selected-index: -1;
+
     // Settings state
     in property <int> settings-folder-count: 0;
     in property <int> settings-folder-index: 0;
@@ -433,6 +501,17 @@ export component AppWindow inherits Window {
     callback resolve-conflict(int, bool);
     callback resolve-path-warning(bool);
     callback browse-folder();
+
+    callback overview-refresh();
+    callback overview-row-clicked(int);
+    callback overview-crumb-clicked(int);
+    callback overview-type-selected(int);
+    callback overview-entry-clicked(int);
+    callback overview-open-folder();
+    callback overview-open-selected();
+    callback overview-reveal-selected();
+    callback overview-copy-selected();
+    callback overview-load-more();
 
     callback settings-folder-selected(int);
     callback settings-general-selected();
@@ -1010,8 +1089,659 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                // ================= Tabs 2-3: Stubs (Overview, Search) =================
-                if root.active-tab == 1 || root.active-tab == 2 : Rectangle {
+                // ======================= Tab 2: Overview =======================
+                if root.active-tab == 1 : Rectangle {
+                    width: parent.width;
+                    height: parent.height;
+                    background: #F7F8FA;
+
+                    VerticalLayout {
+                        width: parent.width;
+                        height: parent.height;
+                        padding: 16px;
+                        spacing: 10px;
+
+                        // Toolbar: saved folder, refresh, open selected day folder
+                        HorizontalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 8px;
+
+                            Text {
+                                text: root.t-sort-folder;
+                                color: #5D6675;
+                                font-size: 13px;
+                                width: 48px;
+                                vertical-alignment: center;
+                            }
+
+                            // Saved-folder selector (shared state with Sort tab)
+                            Rectangle {
+                                width: 300px;
+                                height: 32px;
+                                border-radius: 6px;
+                                border-width: 1px;
+                                border-color: #D8DCE3;
+                                background: root.folders-enabled ? #FFFFFF : #F3F4F6;
+
+                                Text {
+                                    x: 10px;
+                                    y: 0;
+                                    width: parent.width - 34px;
+                                    height: parent.height;
+                                    text: root.selected-folder-text == "" ? "—" : root.selected-folder-text;
+                                    color: root.folders-enabled ? #1B1F27 : #9AA3B2;
+                                    font-size: 13px;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+
+                                Text {
+                                    x: parent.width - 24px;
+                                    y: 0;
+                                    width: 18px;
+                                    height: parent.height;
+                                    text: "v";
+                                    color: #5D6675;
+                                    font-size: 13px;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+
+                                TouchArea {
+                                    enabled: root.folders-enabled;
+                                    mouse-cursor: pointer;
+                                    clicked => {
+                                        root.folders-open = !root.folders-open;
+                                    }
+                                }
+                            }
+
+                            if root.overview-status-text != "" : Text {
+                                text: root.overview-status-text;
+                                color: #5D6675;
+                                font-size: 13px;
+                                vertical-alignment: center;
+                            }
+
+                            Rectangle {
+                                horizontal-stretch: 1;
+                            }
+
+                            SmallButton {
+                                label: root.t-overview-refresh;
+                                width: 104px;
+                                active: root.overview-can-refresh && !root.overview-loading;
+                                clicked => {
+                                    root.overview-refresh();
+                                }
+                            }
+
+                            SmallButton {
+                                label: root.t-overview-open-folder;
+                                width: 184px;
+                                active: root.overview-has-day;
+                                clicked => {
+                                    root.overview-open-folder();
+                                }
+                            }
+                        }
+
+                        // Saved folder list (custom dropdown)
+                        if root.folders-open && root.folders-enabled && root.folder-items.length > 0 : Rectangle {
+                            horizontal-stretch: 1;
+                            height: min(160px, 12px + root.folder-items.length * 30px);
+                            background: #FFFFFF;
+                            border-radius: 6px;
+                            border-width: 1px;
+                            border-color: #D8DCE3;
+
+                            ScrollView {
+                                width: 100%;
+                                height: 100%;
+
+                                VerticalLayout {
+                                    width: 100%;
+                                    padding: 4px;
+                                    spacing: 2px;
+                                    alignment: start;
+
+                                    for folder[i] in root.folder-items : Rectangle {
+                                        height: 28px;
+                                        border-radius: 4px;
+                                        background: root.selected-folder-index == i ? #EFF6FF : transparent;
+
+                                        Text {
+                                            x: 8px;
+                                            y: 0;
+                                            width: parent.width - 16px;
+                                            height: parent.height;
+                                            text: folder;
+                                            color: #1B1F27;
+                                            font-size: 13px;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+
+                                        TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => {
+                                                root.folder-selected(i);
+                                                root.folders-open = false;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Action result (copy/open notifications)
+                        if root.overview-result-text != "" : Text {
+                            text: root.overview-result-text;
+                            color: root.overview-result-kind == 3 ? #B91C1C : #15803D;
+                            font-size: 13px;
+                            font-weight: 600;
+                            wrap: word-wrap;
+                        }
+
+                        // ----- Empty / error / loading states -----
+                        if !root.overview-has-folders : Rectangle {
+                            vertical-stretch: 1;
+                            background: #FFFFFF;
+                            border-radius: 6px;
+                            border-width: 1px;
+                            border-color: #D8DCE3;
+
+                            Text {
+                                x: 32px;
+                                y: 0;
+                                width: parent.width - 64px;
+                                height: parent.height;
+                                text: root.t-overview-no-folders;
+                                color: #5D6675;
+                                font-size: 14px;
+                                wrap: word-wrap;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        if root.overview-has-folders && root.overview-has-error : Rectangle {
+                            vertical-stretch: 1;
+                            background: #FEF2F2;
+                            border-radius: 6px;
+                            border-width: 1px;
+                            border-color: #FCA5A5;
+
+                            Text {
+                                x: 32px;
+                                y: 0;
+                                width: parent.width - 64px;
+                                height: parent.height;
+                                text: root.overview-error-text;
+                                color: #B91C1C;
+                                font-size: 14px;
+                                font-weight: 600;
+                                wrap: word-wrap;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        if root.overview-has-folders && !root.overview-has-error && root.overview-is-empty : Rectangle {
+                            vertical-stretch: 1;
+                            background: #FFFFFF;
+                            border-radius: 6px;
+                            border-width: 1px;
+                            border-color: #D8DCE3;
+
+                            VerticalLayout {
+                                alignment: center;
+                                padding: 24px;
+                                spacing: 14px;
+
+                                Text {
+                                    width: 100%;
+                                    text: root.t-overview-empty;
+                                    color: #5D6675;
+                                    font-size: 14px;
+                                    wrap: word-wrap;
+                                    horizontal-alignment: center;
+                                }
+
+                                HorizontalLayout {
+                                    alignment: center;
+
+                                    SmallButton {
+                                        label: root.t-overview-go-sort;
+                                        width: 196px;
+                                        primary: true;
+                                        clicked => {
+                                            root.tab-selected(0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if root.overview-has-folders && !root.overview-has-error && root.overview-loading && !root.overview-has-tree : Rectangle {
+                            vertical-stretch: 1;
+                            background: #FFFFFF;
+                            border-radius: 6px;
+                            border-width: 1px;
+                            border-color: #D8DCE3;
+
+                            Text {
+                                x: 32px;
+                                y: 0;
+                                width: parent.width - 64px;
+                                height: parent.height;
+                                text: root.t-overview-loading;
+                                color: #5D6675;
+                                font-size: 14px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        // ----- Tree + day contents -----
+                        if root.overview-has-tree : HorizontalLayout {
+                            horizontal-stretch: 1;
+                            vertical-stretch: 1;
+                            spacing: 12px;
+
+                            // Left: year -> month -> day tree
+                            Rectangle {
+                                width: 310px;
+                                vertical-stretch: 1;
+                                background: #FFFFFF;
+                                border-radius: 6px;
+                                border-width: 1px;
+                                border-color: #D8DCE3;
+
+                                VerticalLayout {
+                                    padding: 10px;
+                                    spacing: 6px;
+
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        alignment: end;
+
+                                        Text {
+                                            text: root.t-overview-tree-title;
+                                            color: #1B1F27;
+                                            font-size: 15px;
+                                            font-weight: 600;
+                                            horizontal-stretch: 1;
+                                        }
+
+                                        Text {
+                                            text: root.t-overview-tree-hint;
+                                            color: #9AA3B2;
+                                            font-size: 11px;
+                                            vertical-alignment: bottom;
+                                        }
+                                    }
+
+                                    Text {
+                                        text: root.overview-stats-text;
+                                        color: #5D6675;
+                                        font-size: 12px;
+                                        overflow: elide;
+                                    }
+
+                                    Rectangle {
+                                        height: 1px;
+                                        background: #E5E7EB;
+                                    }
+
+                                    Rectangle {
+                                        vertical-stretch: 1;
+                                        width: 100%;
+
+                                        ScrollView {
+                                            width: 100%;
+                                            height: 100%;
+
+                                            VerticalLayout {
+                                                width: 100%;
+                                                spacing: 1px;
+                                                alignment: start;
+
+                                                for row[idx] in root.overview-tree-rows : Rectangle {
+                                                    height: 28px;
+                                                    border-radius: 4px;
+                                                    background: row.selected ? #EFF6FF : transparent;
+
+                                                    HorizontalLayout {
+                                                        padding-left: 4px;
+                                                        padding-right: 6px;
+                                                        spacing: 4px;
+                                                        alignment: center;
+
+                                                        Rectangle {
+                                                            width: 14px * row.depth;
+                                                        }
+
+                                                        Text {
+                                                            text: row.kind == 2 ? "•" : (row.expanded ? "▾" : "▸");
+                                                            width: 14px;
+                                                            color: #5D6675;
+                                                            font-size: 12px;
+                                                            horizontal-alignment: center;
+                                                            vertical-alignment: center;
+                                                        }
+
+                                                        Text {
+                                                            text: row.label;
+                                                            color: row.selected ? #1D4ED8 : #1B1F27;
+                                                            font-size: 13px;
+                                                            font-weight: row.selected || row.kind < 2 ? 600 : 400;
+                                                            vertical-alignment: center;
+                                                        }
+
+                                                        Text {
+                                                            text: row.count;
+                                                            color: #5D6675;
+                                                            font-size: 12px;
+                                                            vertical-alignment: center;
+                                                        }
+
+                                                        Rectangle {
+                                                            horizontal-stretch: 1;
+                                                        }
+
+                                                        Text {
+                                                            text: row.size;
+                                                            color: #9AA3B2;
+                                                            font-size: 11px;
+                                                            vertical-alignment: center;
+                                                        }
+                                                    }
+
+                                                    TouchArea {
+                                                        mouse-cursor: pointer;
+                                                        clicked => {
+                                                            root.overview-row-clicked(idx);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Right: selected day contents (master-detail)
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                vertical-stretch: 1;
+                                background: #FFFFFF;
+                                border-radius: 6px;
+                                border-width: 1px;
+                                border-color: #D8DCE3;
+
+                                if !root.overview-has-day : Text {
+                                    text: root.t-overview-select-day;
+                                    color: #5D6675;
+                                    font-size: 14px;
+                                    wrap: word-wrap;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                    width: parent.width;
+                                    height: parent.height;
+                                }
+
+                                if root.overview-has-day : VerticalLayout {
+                                    width: parent.width;
+                                    height: parent.height;
+                                    padding: 12px;
+                                    spacing: 8px;
+
+                                    // Breadcrumbs + totals of the selected day
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        alignment: center;
+
+                                        for crumb[idx] in root.overview-crumbs : HorizontalLayout {
+                                            width: idx == 0 ? 62px : 56px;
+                                            height: 26px;
+                                            spacing: 4px;
+                                            alignment: center;
+
+                                            if idx > 0 : Text {
+                                                text: "/";
+                                                width: 8px;
+                                                color: #9AA3B2;
+                                                font-size: 14px;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                            }
+
+                                            Rectangle {
+                                                width: idx == 0 ? 50px : 44px;
+                                                height: 26px;
+                                                border-radius: 4px;
+                                                background: idx < 2 ? #EFF6FF : transparent;
+
+                                                Text {
+                                                    text: crumb;
+                                                    color: idx < 2 ? #1D4ED8 : #1B1F27;
+                                                    font-size: 14px;
+                                                    font-weight: 600;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
+
+                                                TouchArea {
+                                                    enabled: idx < 2;
+                                                    mouse-cursor: pointer;
+                                                    clicked => {
+                                                        root.overview-crumb-clicked(idx);
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        Rectangle {
+                                            horizontal-stretch: 1;
+                                        }
+
+                                        Text {
+                                            text: root.overview-day-totals-text;
+                                            color: #5D6675;
+                                            font-size: 12px;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+
+                                    // Type chips (horizontal strip)
+                                    ScrollView {
+                                        width: 100%;
+                                        height: 40px;
+
+                                        HorizontalLayout {
+                                            width: root.overview-chips-width;
+                                            height: 30px;
+                                            spacing: 6px;
+                                            alignment: start;
+
+                                            for chip[idx] in root.overview-type-chips : OptionButton {
+                                                label: chip.label;
+                                                width: 1px * chip.width;
+                                                selected: root.overview-type-filter == idx;
+                                                clicked => {
+                                                    root.overview-type-selected(idx);
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // Item actions for the selected row
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        alignment: start;
+
+                                        SmallButton {
+                                            label: root.t-overview-open;
+                                            width: 92px;
+                                            active: root.overview-has-selected;
+                                            clicked => {
+                                                root.overview-open-selected();
+                                            }
+                                        }
+
+                                        SmallButton {
+                                            label: root.t-overview-reveal;
+                                            width: 148px;
+                                            active: root.overview-has-selected;
+                                            clicked => {
+                                                root.overview-reveal-selected();
+                                            }
+                                        }
+
+                                        SmallButton {
+                                            label: root.t-overview-copy;
+                                            width: 148px;
+                                            active: root.overview-has-selected;
+                                            clicked => {
+                                                root.overview-copy-selected();
+                                            }
+                                        }
+                                    }
+
+                                    // Day items table
+                                    Rectangle {
+                                        vertical-stretch: 1;
+                                        background: #FFFFFF;
+                                        border-radius: 4px;
+                                        border-width: 1px;
+                                        border-color: #E5E7EB;
+
+                                        if root.overview-day-rows.length == 0 : Text {
+                                            text: root.overview-day-empty-text;
+                                            color: #5D6675;
+                                            font-size: 13px;
+                                            wrap: word-wrap;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                            width: parent.width;
+                                            height: parent.height;
+                                        }
+
+                                        if root.overview-day-rows.length > 0 : ScrollView {
+                                            width: 100%;
+                                            height: 100%;
+
+                                            VerticalLayout {
+                                                width: 800px;
+                                                spacing: 0;
+                                                alignment: start;
+
+                                                Rectangle {
+                                                    width: 100%;
+                                                    height: 28px;
+                                                    background: #EEF1F5;
+
+                                                    HorizontalLayout {
+                                                        width: 100%;
+                                                        padding-left: 8px;
+                                                        padding-right: 8px;
+                                                        spacing: 6px;
+                                                        alignment: center;
+
+                                                        Text { text: root.t-overview-col-name; width: 380px; horizontal-alignment: left; color: #5D6675; font-size: 12px; font-weight: 600; overflow: elide; }
+                                                        Text { text: root.t-overview-col-type; width: 150px; horizontal-alignment: left; color: #5D6675; font-size: 12px; font-weight: 600; overflow: elide; }
+                                                        Text { text: root.t-overview-col-size; width: 90px; color: #5D6675; font-size: 12px; font-weight: 600; horizontal-alignment: right; overflow: elide; }
+                                                        Text { text: root.t-overview-col-modified; width: 140px; horizontal-alignment: left; color: #5D6675; font-size: 12px; font-weight: 600; overflow: elide; }
+                                                    }
+                                                }
+
+                                                for row[idx] in root.overview-day-rows : Rectangle {
+                                                    width: 100%;
+                                                    height: 28px;
+                                                    background: root.overview-selected-index == idx ? #EFF6FF : (Math.mod(idx, 2) == 0 ? #FFFFFF : #FAFBFC);
+
+                                                    HorizontalLayout {
+                                                        width: 100%;
+                                                        padding-left: 8px;
+                                                        padding-right: 8px;
+                                                        spacing: 6px;
+                                                        alignment: center;
+
+                                                        Text {
+                                                            text: row.name;
+                                                            width: 380px;
+                                                            horizontal-alignment: left;
+                                                            color: root.overview-selected-index == idx ? #1D4ED8 : #1B1F27;
+                                                            font-weight: root.overview-selected-index == idx ? 600 : 400;
+                                                            font-size: 13px;
+                                                            overflow: elide;
+                                                        }
+                                                        Text {
+                                                            text: row.kind;
+                                                            width: 150px;
+                                                            horizontal-alignment: left;
+                                                            color: row.tone == 1 ? #1D4ED8 : #5D6675;
+                                                            font-size: 12px;
+                                                            overflow: elide;
+                                                        }
+                                                        Text {
+                                                            text: row.size;
+                                                            width: 90px;
+                                                            color: #5D6675;
+                                                            font-size: 12px;
+                                                            horizontal-alignment: right;
+                                                            overflow: elide;
+                                                        }
+                                                        Text {
+                                                            text: row.modified;
+                                                            width: 140px;
+                                                            horizontal-alignment: left;
+                                                            color: #5D6675;
+                                                            font-size: 12px;
+                                                            overflow: elide;
+                                                        }
+                                                    }
+
+                                                    TouchArea {
+                                                        mouse-cursor: pointer;
+                                                        clicked => {
+                                                            root.overview-entry-clicked(idx);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // Paging footer
+                                    HorizontalLayout {
+                                        spacing: 8px;
+
+                                        Text {
+                                            text: root.overview-note-text;
+                                            color: #9AA3B2;
+                                            font-size: 12px;
+                                            horizontal-stretch: 1;
+                                            vertical-alignment: center;
+                                        }
+
+                                        if root.overview-has-more : SmallButton {
+                                            label: root.t-overview-load-more;
+                                            width: 128px;
+                                            clicked => {
+                                                root.overview-load-more();
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // ================= Tab 3: Search (stub) =================
+                if root.active-tab == 2 : Rectangle {
                     width: 100%;
                     height: 100%;
                     background: #F7F8FA;
@@ -1022,14 +1752,14 @@ export component AppWindow inherits Window {
                         alignment: start;
 
                         Text {
-                            text: root.tab-headings[root.active-tab];
+                            text: root.tab-headings[2];
                             color: #1B1F27;
                             font-size: 22px;
                             font-weight: 600;
                         }
 
                         Text {
-                            text: root.tab-hints[root.active-tab];
+                            text: root.tab-hints[2];
                             color: #5D6675;
                             font-size: 14px;
                             wrap: word-wrap;

@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,6 +16,7 @@ use sorter_core::config::{
 use sorter_core::error::CoreError;
 use sorter_core::execute::{execute_plan, ExecProgress};
 use sorter_core::journal::{ItemState, Journal, OperationRecord, OperationStatus};
+use sorter_core::overview::{load_day, scan_overview, DayContents, DayEntry, DayKey, OverviewTree};
 use sorter_core::path_guard::{missing_path_entries, PathGuard};
 use sorter_core::paths::{normalize_path, path_key, DataPaths};
 use sorter_core::plan::{
@@ -29,13 +31,21 @@ use crate::journal_view::{
     format_timestamp, format_undo_result, item_status, legacy_and_path_notice,
     operation_counts_text, operation_title, operation_tone, reason_label, undo_block_label,
 };
+use crate::overview_view::{chip_label, chip_width, format_modified, is_double_click, tree_label};
 use crate::settings_form::{
     folder_has_other_language_folders, format_globs, parse_globs, parse_number,
 };
-use crate::{AppWindow, FilterGroupChip, JournalItemRow, JournalRow, PlanRow};
+use crate::shell::{open_path, reveal_in_folder};
+use crate::{
+    AppWindow, FilterGroupChip, JournalItemRow, JournalRow, OverviewChip, OverviewDayRow,
+    OverviewTreeRow, PlanRow,
+};
 
 const MAX_PLAN_ROWS: usize = 300;
 const MAX_JOURNAL_ROWS: usize = 500;
+const OVERVIEW_PAGE: usize = 300;
+/// Two clicks on the same overview row within this interval open the item.
+const OVERVIEW_DOUBLE_CLICK: Duration = Duration::from_millis(500);
 const SETTINGS_SAVE_DELAY: Duration = Duration::from_millis(400);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -50,6 +60,10 @@ enum WorkerEvent {
     Progress(ExecProgress),
     ExecuteDone(Result<OperationRecord, CoreError>),
     UndoDone(Result<OperationRecord, CoreError>),
+    OverviewDone {
+        folder_key: String,
+        result: Result<OverviewTree, CoreError>,
+    },
 }
 
 #[derive(Default)]
@@ -99,6 +113,24 @@ struct AppState {
     journal_result: Option<(String, i32)>,
     journal_error: Option<String>,
     missing_paths: Vec<PathBuf>,
+    // Overview tab (read-only; independent from the blocking job slot)
+    overview: Option<OverviewTree>,
+    overview_loaded_key: Option<String>,
+    overview_loading: bool,
+    overview_request_key: Option<String>,
+    overview_error: Option<String>,
+    overview_expanded_years: BTreeSet<u32>,
+    overview_expanded_months: BTreeSet<(u32, u32)>,
+    overview_selected_day: Option<DayKey>,
+    overview_day: Option<DayContents>,
+    overview_type_filter: Option<FileType>,
+    overview_day_limit: usize,
+    overview_selected_entry: Option<PathBuf>,
+    /// Last click on a day row: `(entry path, time)`; two clicks on the same
+    /// entry within [`OVERVIEW_DOUBLE_CLICK`] open it (double-click).
+    overview_last_click: Option<(PathBuf, Instant)>,
+    overview_result: Option<(String, i32)>,
+    overview_clipboard: Option<arboard::Clipboard>,
 }
 
 pub struct Controller {
@@ -205,6 +237,21 @@ impl Controller {
             journal_result: None,
             journal_error: None,
             missing_paths: missing_path_entries(),
+            overview: None,
+            overview_loaded_key: None,
+            overview_loading: false,
+            overview_request_key: None,
+            overview_error: None,
+            overview_expanded_years: BTreeSet::new(),
+            overview_expanded_months: BTreeSet::new(),
+            overview_selected_day: None,
+            overview_day: None,
+            overview_type_filter: None,
+            overview_day_limit: OVERVIEW_PAGE,
+            overview_selected_entry: None,
+            overview_last_click: None,
+            overview_result: None,
+            overview_clipboard: None,
         };
         reload_journal(&mut state);
         update_lang_mismatch(&mut state);
@@ -325,6 +372,87 @@ impl Controller {
         app.on_browse_folder(move || {
             if let Some(app) = weak.upgrade() {
                 ctrl.browse_folder(&app);
+            }
+        });
+
+        // Overview tab
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        app.on_overview_refresh(move || {
+            if let Some(app) = weak.upgrade() {
+                ctrl.overview_refresh(&app);
+            }
+        });
+
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        app.on_overview_row_clicked(move |index| {
+            if let Some(app) = weak.upgrade() {
+                ctrl.overview_row_clicked(&app, index);
+            }
+        });
+
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        app.on_overview_crumb_clicked(move |index| {
+            if let Some(app) = weak.upgrade() {
+                ctrl.overview_crumb_clicked(&app, index);
+            }
+        });
+
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        app.on_overview_type_selected(move |index| {
+            if let Some(app) = weak.upgrade() {
+                ctrl.overview_type_selected(&app, index);
+            }
+        });
+
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        app.on_overview_entry_clicked(move |index| {
+            if let Some(app) = weak.upgrade() {
+                ctrl.overview_entry_clicked(&app, index);
+            }
+        });
+
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        app.on_overview_open_folder(move || {
+            if let Some(app) = weak.upgrade() {
+                ctrl.overview_open_folder(&app);
+            }
+        });
+
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        app.on_overview_open_selected(move || {
+            if let Some(app) = weak.upgrade() {
+                ctrl.overview_open_selected(&app);
+            }
+        });
+
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        app.on_overview_reveal_selected(move || {
+            if let Some(app) = weak.upgrade() {
+                ctrl.overview_reveal_selected(&app);
+            }
+        });
+
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        app.on_overview_copy_selected(move || {
+            if let Some(app) = weak.upgrade() {
+                ctrl.overview_copy_selected(&app);
+            }
+        });
+
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        app.on_overview_load_more(move || {
+            if let Some(app) = weak.upgrade() {
+                ctrl.overview_load_more(&app);
             }
         });
 
@@ -512,15 +640,24 @@ impl Controller {
     }
 
     fn switch_tab(&self, app: &AppWindow, index: i32) {
-        {
+        let overview_spawned = {
             let mut state = self.state.borrow_mut();
             flush_settings_save(&mut state);
             app.set_active_tab(index);
+            app.set_folders_open(false);
             if index == 4 {
                 reload_journal(&mut state);
             }
-        }
+            if index == 1 {
+                spawn_overview_refresh(&mut state, false)
+            } else {
+                false
+            }
+        };
         self.refresh(app);
+        if overview_spawned {
+            self.start_timer(app);
+        }
     }
 
     fn toggle_language(&self, app: &AppWindow) {
@@ -557,7 +694,7 @@ impl Controller {
     }
 
     fn select_folder(&self, app: &AppWindow, index: usize) {
-        {
+        let overview_spawned = {
             let mut state = self.state.borrow_mut();
             flush_settings_save(&mut state);
             let folders = saved_folders(&state.config);
@@ -578,15 +715,24 @@ impl Controller {
                 state.progress_current = None;
                 state.config.ui.last_folder = Some(path);
                 persist(&mut state);
+                reset_overview_state(&mut state);
             }
             state.settings_errors = SettingsErrors::default();
             state.settings_saved_note = false;
             state.settings_save_error = None;
             state.journal_result = None;
             update_lang_mismatch(&mut state);
-        }
+            if app.get_active_tab() == 1 {
+                spawn_overview_refresh(&mut state, false)
+            } else {
+                false
+            }
+        };
         sync_settings_text(app, &self.state.borrow());
         self.refresh(app);
+        if overview_spawned {
+            self.start_timer(app);
+        }
     }
 
     fn select_general_settings(&self, app: &AppWindow) {
@@ -602,7 +748,7 @@ impl Controller {
     }
 
     fn add_folder(&self, app: &AppWindow, path_text: &str) {
-        {
+        let overview_spawned = {
             let mut state = self.state.borrow_mut();
             flush_settings_save(&mut state);
             let s = Strings::load(state.language);
@@ -633,11 +779,20 @@ impl Controller {
                     update_lang_mismatch(&mut state);
                     persist(&mut state);
                     app.set_new_folder_path(SharedString::default());
+                    reset_overview_state(&mut state);
                 }
             }
-        }
+            if app.get_active_tab() == 1 {
+                spawn_overview_refresh(&mut state, false)
+            } else {
+                false
+            }
+        };
         sync_settings_text(app, &self.state.borrow());
         self.refresh(app);
+        if overview_spawned {
+            self.start_timer(app);
+        }
     }
 
     fn select_policy(&self, app: &AppWindow, index: i32) {
@@ -860,6 +1015,214 @@ impl Controller {
                 self.refresh(app);
             }
         }
+    }
+
+    // ----- Overview tab -------------------------------------------------
+
+    fn overview_refresh(&self, app: &AppWindow) {
+        let spawned = {
+            let mut state = self.state.borrow_mut();
+            spawn_overview_refresh(&mut state, true)
+        };
+        self.refresh(app);
+        if spawned {
+            self.start_timer(app);
+        }
+    }
+
+    fn overview_row_clicked(&self, app: &AppWindow, index: i32) {
+        {
+            let mut state = self.state.borrow_mut();
+            let nodes = match state.overview.as_ref() {
+                Some(tree) => flatten_overview(
+                    tree,
+                    &state.overview_expanded_years,
+                    &state.overview_expanded_months,
+                ),
+                None => return,
+            };
+            let Some(node) = nodes.get(index.max(0) as usize).copied() else {
+                return;
+            };
+            match node {
+                OverviewNodeRef::Year(year) => {
+                    if !state.overview_expanded_years.remove(&year) {
+                        state.overview_expanded_years.insert(year);
+                    }
+                }
+                OverviewNodeRef::Month(year, month) => {
+                    let key = (year, month);
+                    if !state.overview_expanded_months.remove(&key) {
+                        state.overview_expanded_months.insert(key);
+                    }
+                }
+                OverviewNodeRef::Day(year, month, day) => {
+                    select_overview_day(&mut state, (year, month, day));
+                }
+            }
+        }
+        self.refresh(app);
+    }
+
+    fn overview_crumb_clicked(&self, app: &AppWindow, index: i32) {
+        {
+            let mut state = self.state.borrow_mut();
+            let Some((year, month, _day)) = state.overview_selected_day else {
+                return;
+            };
+            let target = match state.overview.as_ref() {
+                Some(tree) => match index {
+                    0 => tree.newest_day_in_year(year),
+                    1 => tree.newest_day_in_month(year, month),
+                    _ => None,
+                },
+                None => None,
+            };
+            if let Some(key) = target {
+                select_overview_day(&mut state, key);
+            }
+        }
+        self.refresh(app);
+    }
+
+    fn overview_type_selected(&self, app: &AppWindow, index: i32) {
+        {
+            let mut state = self.state.borrow_mut();
+            let Some(options) = state.overview_day.as_ref().map(|day| {
+                let mut options: Vec<Option<FileType>> = vec![None];
+                options.extend(day.type_counts().into_iter().map(|(ty, _)| Some(ty)));
+                options
+            }) else {
+                return;
+            };
+            let Some(filter) = options.get(index.max(0) as usize).copied() else {
+                return;
+            };
+            if state.overview_type_filter == filter {
+                return;
+            }
+            state.overview_type_filter = filter;
+            state.overview_day_limit = OVERVIEW_PAGE;
+            state.overview_selected_entry = None;
+            state.overview_last_click = None;
+            state.overview_result = None;
+        }
+        self.refresh(app);
+    }
+
+    fn overview_entry_clicked(&self, app: &AppWindow, index: i32) {
+        // Slint rebuilds row items when the selection changes, which resets
+        // its built-in click counter between the two clicks of a double
+        // click. Detect the double click here instead: the second click on
+        // the same entry within the interval opens it.
+        let open_entry = {
+            let mut state = self.state.borrow_mut();
+            let Some(entry) = overview_entry_at(&state, index) else {
+                return;
+            };
+            let now = Instant::now();
+            let is_double = is_double_click(
+                state.overview_last_click.as_ref(),
+                &entry.path,
+                now,
+                OVERVIEW_DOUBLE_CLICK,
+            );
+            state.overview_selected_entry = Some(entry.path.clone());
+            state.overview_result = None;
+            if is_double {
+                state.overview_last_click = None;
+                Some(entry)
+            } else {
+                state.overview_last_click = Some((entry.path.clone(), now));
+                None
+            }
+        };
+        if let Some(entry) = open_entry {
+            let outcome = open_path(&entry.path);
+            self.set_overview_outcome(app, outcome, "overview_open_failed");
+        } else {
+            self.refresh(app);
+        }
+    }
+
+    fn overview_open_folder(&self, app: &AppWindow) {
+        let path = {
+            let state = self.state.borrow();
+            state.overview_day.as_ref().map(|day| day.path.clone())
+        };
+        let Some(path) = path else {
+            return;
+        };
+        let outcome = open_path(&path);
+        self.set_overview_outcome(app, outcome, "overview_open_failed");
+    }
+
+    fn overview_open_selected(&self, app: &AppWindow) {
+        let entry = {
+            let state = self.state.borrow();
+            selected_overview_entry(&state)
+        };
+        let Some(entry) = entry else {
+            return;
+        };
+        let outcome = open_path(&entry.path);
+        self.set_overview_outcome(app, outcome, "overview_open_failed");
+    }
+
+    fn overview_reveal_selected(&self, app: &AppWindow) {
+        let entry = {
+            let state = self.state.borrow();
+            selected_overview_entry(&state)
+        };
+        let Some(entry) = entry else {
+            return;
+        };
+        let outcome = reveal_in_folder(&entry.path);
+        self.set_overview_outcome(app, outcome, "overview_reveal_failed");
+    }
+
+    fn overview_copy_selected(&self, app: &AppWindow) {
+        let path = {
+            let state = self.state.borrow();
+            selected_overview_entry(&state).map(|entry| entry.path.to_string_lossy().into_owned())
+        };
+        let Some(path) = path else {
+            return;
+        };
+        let outcome = {
+            let mut state = self.state.borrow_mut();
+            copy_to_clipboard(&mut state.overview_clipboard, &path)
+        };
+        {
+            let mut state = self.state.borrow_mut();
+            let s = Strings::load(state.language);
+            state.overview_result = Some(match outcome {
+                Ok(()) => (s.text("overview_copied"), 1),
+                Err(message) => (s.format("overview_copy_failed", &[("msg", &message)]), 3),
+            });
+        }
+        self.refresh(app);
+    }
+
+    fn overview_load_more(&self, app: &AppWindow) {
+        {
+            let mut state = self.state.borrow_mut();
+            state.overview_day_limit = state.overview_day_limit.saturating_add(OVERVIEW_PAGE);
+            state.overview_last_click = None;
+        }
+        self.refresh(app);
+    }
+
+    fn set_overview_outcome(&self, app: &AppWindow, outcome: Result<(), String>, error_key: &str) {
+        {
+            let mut state = self.state.borrow_mut();
+            let s = Strings::load(state.language);
+            state.overview_result = match outcome {
+                Ok(()) => None,
+                Err(message) => Some((s.format(error_key, &[("msg", &message)]), 3)),
+            };
+        }
+        self.refresh(app);
     }
 
     // ----- Settings tab -------------------------------------------------
@@ -1259,6 +1622,7 @@ impl Controller {
                     state.journal_result = None;
                     update_lang_mismatch(&mut state);
                     persist(&mut state);
+                    reset_overview_state(&mut state);
                     false
                 }
                 ConfirmAction::Undo { op_id } => {
@@ -1322,7 +1686,7 @@ impl Controller {
                             flush_settings_save(&mut st);
                         }
                     }
-                    st.job.is_none() && st.settings_dirty_since.is_none()
+                    st.job.is_none() && st.settings_dirty_since.is_none() && !st.overview_loading
                 };
                 if let Some(app) = weak.upgrade() {
                     refresh_all(&app, &state.borrow());
@@ -1331,6 +1695,301 @@ impl Controller {
                     cb_timer.stop();
                 }
             });
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OverviewNodeRef {
+    Year(u32),
+    Month(u32, u32),
+    Day(u32, u32, u32),
+}
+
+fn flatten_overview(
+    tree: &OverviewTree,
+    expanded_years: &BTreeSet<u32>,
+    expanded_months: &BTreeSet<(u32, u32)>,
+) -> Vec<OverviewNodeRef> {
+    let mut nodes = Vec::new();
+    for year in &tree.years {
+        nodes.push(OverviewNodeRef::Year(year.year));
+        if !expanded_years.contains(&year.year) {
+            continue;
+        }
+        for month in &year.months {
+            nodes.push(OverviewNodeRef::Month(year.year, month.month));
+            if !expanded_months.contains(&(year.year, month.month)) {
+                continue;
+            }
+            for day in &month.days {
+                nodes.push(OverviewNodeRef::Day(year.year, month.month, day.day));
+            }
+        }
+    }
+    nodes
+}
+
+fn build_overview_tree_rows(
+    tree: &OverviewTree,
+    expanded_years: &BTreeSet<u32>,
+    expanded_months: &BTreeSet<(u32, u32)>,
+    selected_day: Option<DayKey>,
+) -> Vec<OverviewTreeRow> {
+    let mut rows = Vec::new();
+    for year in &tree.years {
+        rows.push(OverviewTreeRow {
+            label: SharedString::from(tree_label(0, year.year)),
+            count: SharedString::from(format!("({})", year.item_count)),
+            size: SharedString::from(format_size(year.total_size)),
+            depth: 0,
+            expanded: expanded_years.contains(&year.year),
+            selected: false,
+            kind: 0,
+        });
+        if !expanded_years.contains(&year.year) {
+            continue;
+        }
+        for month in &year.months {
+            rows.push(OverviewTreeRow {
+                label: SharedString::from(tree_label(1, month.month)),
+                count: SharedString::from(format!("({})", month.item_count)),
+                size: SharedString::from(format_size(month.total_size)),
+                depth: 1,
+                expanded: expanded_months.contains(&(year.year, month.month)),
+                selected: false,
+                kind: 1,
+            });
+            if !expanded_months.contains(&(year.year, month.month)) {
+                continue;
+            }
+            for day in &month.days {
+                rows.push(OverviewTreeRow {
+                    label: SharedString::from(tree_label(2, day.day)),
+                    count: SharedString::from(format!("({})", day.item_count)),
+                    size: SharedString::from(format_size(day.total_size)),
+                    depth: 2,
+                    expanded: false,
+                    selected: selected_day == Some((year.year, month.month, day.day)),
+                    kind: 2,
+                });
+            }
+        }
+    }
+    rows
+}
+
+fn build_overview_chips(
+    day: &DayContents,
+    s: &Strings,
+    folder_language: FolderLanguage,
+    selected: Option<FileType>,
+) -> (Vec<OverviewChip>, i32, f32) {
+    let mut options: Vec<(Option<FileType>, usize)> = vec![(None, day.entries.len())];
+    options.extend(
+        day.type_counts()
+            .into_iter()
+            .map(|(ty, count)| (Some(ty), count)),
+    );
+    let mut chips = Vec::with_capacity(options.len());
+    let mut total_width = 4.0f32;
+    let mut selected_index = 0i32;
+    for (index, (filter, count)) in options.iter().enumerate() {
+        let label = chip_label(s, folder_language, *filter, *count);
+        let width = chip_width(&label);
+        total_width += width as f32 + if index > 0 { 6.0 } else { 0.0 };
+        if *filter == selected {
+            selected_index = index as i32;
+        }
+        chips.push(OverviewChip {
+            label: SharedString::from(label),
+            width,
+        });
+    }
+    (chips, selected_index, total_width)
+}
+
+fn reset_overview_state(state: &mut AppState) {
+    state.overview = None;
+    state.overview_loaded_key = None;
+    state.overview_loading = false;
+    state.overview_request_key = None;
+    state.overview_error = None;
+    state.overview_expanded_years.clear();
+    state.overview_expanded_months.clear();
+    state.overview_selected_day = None;
+    state.overview_day = None;
+    state.overview_type_filter = None;
+    state.overview_day_limit = OVERVIEW_PAGE;
+    state.overview_selected_entry = None;
+    state.overview_last_click = None;
+    state.overview_result = None;
+}
+
+/// Starts a background overview scan for the selected folder.
+///
+/// With `force = false` nothing happens when the folder is already being
+/// scanned or its tree is already loaded. Returns `true` when a worker thread
+/// was spawned (the caller must start the polling timer).
+fn spawn_overview_refresh(state: &mut AppState, force: bool) -> bool {
+    let Some(path) = state.selected.clone() else {
+        return false;
+    };
+    let key = path_key(&path);
+    if state.overview_loading && state.overview_request_key.as_deref() == Some(key.as_str()) {
+        return false;
+    }
+    if !force
+        && state.overview.is_some()
+        && state.overview_loaded_key.as_deref() == Some(key.as_str())
+    {
+        return false;
+    }
+    if !path.is_dir() {
+        state.overview = None;
+        state.overview_loaded_key = None;
+        state.overview_loading = false;
+        state.overview_request_key = None;
+        state.overview_selected_day = None;
+        state.overview_day = None;
+        state.overview_selected_entry = None;
+        let s = Strings::load(state.language);
+        state.overview_error = Some(s.text("overview_error_missing"));
+        return false;
+    }
+    let tx = state.tx.clone();
+    state.overview_loading = true;
+    state.overview_request_key = Some(key.clone());
+    state.overview_error = None;
+    state.overview_result = None;
+    state.overview_last_click = None;
+    state.overview_day_limit = OVERVIEW_PAGE;
+    std::thread::spawn(move || {
+        let result = scan_overview(&path);
+        let _ = tx.send(WorkerEvent::OverviewDone {
+            folder_key: key,
+            result,
+        });
+    });
+    true
+}
+
+fn apply_overview_tree(state: &mut AppState, tree: OverviewTree) {
+    let previous = state
+        .overview_selected_day
+        .filter(|key| tree.find_day(*key).is_some());
+    let selection = previous.or_else(|| tree.newest_day());
+    state.overview = Some(tree);
+    state.overview_selected_day = selection;
+    state.overview_day = None;
+    state.overview_selected_entry = None;
+    state.overview_day_limit = OVERVIEW_PAGE;
+    if let Some(key) = selection {
+        state.overview_expanded_years.insert(key.0);
+        state.overview_expanded_months.insert((key.0, key.1));
+        if previous.is_none() {
+            state.overview_type_filter = None;
+        }
+        reload_overview_day(state);
+    } else {
+        state.overview_type_filter = None;
+    }
+}
+
+fn reload_overview_day(state: &mut AppState) {
+    state.overview_day = None;
+    state.overview_last_click = None;
+    let Some(key) = state.overview_selected_day else {
+        return;
+    };
+    let Some(path) = state
+        .overview
+        .as_ref()
+        .and_then(|tree| tree.find_day(key))
+        .map(|day| day.path.clone())
+    else {
+        return;
+    };
+    match load_day(&path) {
+        Ok(contents) => {
+            if let Some(filter) = state.overview_type_filter {
+                if !contents.has_type(filter) {
+                    state.overview_type_filter = None;
+                }
+            }
+            if let Some(selected) = &state.overview_selected_entry {
+                if !contents.entries.iter().any(|entry| &entry.path == selected) {
+                    state.overview_selected_entry = None;
+                }
+            }
+            state.overview_day = Some(contents);
+        }
+        Err(err) => {
+            let s = Strings::load(state.language);
+            state.overview_day = None;
+            state.overview_result = Some((format_overview_error(&s, &err), 3));
+        }
+    }
+}
+
+fn select_overview_day(state: &mut AppState, key: DayKey) -> bool {
+    let exists = state
+        .overview
+        .as_ref()
+        .is_some_and(|tree| tree.find_day(key).is_some());
+    if !exists {
+        return false;
+    }
+    state.overview_selected_day = Some(key);
+    state.overview_expanded_years.insert(key.0);
+    state.overview_expanded_months.insert((key.0, key.1));
+    state.overview_type_filter = None;
+    state.overview_selected_entry = None;
+    state.overview_day_limit = OVERVIEW_PAGE;
+    state.overview_result = None;
+    reload_overview_day(state);
+    true
+}
+
+fn overview_entry_at(state: &AppState, index: i32) -> Option<DayEntry> {
+    if index < 0 {
+        return None;
+    }
+    let day = state.overview_day.as_ref()?;
+    let filter = state.overview_type_filter;
+    day.entries
+        .iter()
+        .filter(|entry| filter.is_none_or(|ty| entry.file_type == ty))
+        .take(state.overview_day_limit)
+        .nth(index as usize)
+        .cloned()
+}
+
+fn selected_overview_entry(state: &AppState) -> Option<DayEntry> {
+    let path = state.overview_selected_entry.as_ref()?;
+    let day = state.overview_day.as_ref()?;
+    day.entries
+        .iter()
+        .find(|entry| &entry.path == path)
+        .cloned()
+}
+
+fn copy_to_clipboard(clipboard: &mut Option<arboard::Clipboard>, text: &str) -> Result<(), String> {
+    if clipboard.is_none() {
+        *clipboard = Some(arboard::Clipboard::new().map_err(|err| err.to_string())?);
+    }
+    clipboard
+        .as_mut()
+        .expect("clipboard was initialized above")
+        .set_text(text.to_owned())
+        .map_err(|err| err.to_string())
+}
+
+fn format_overview_error(s: &Strings, err: &CoreError) -> String {
+    match err {
+        CoreError::Io(io) if io.kind() == std::io::ErrorKind::PermissionDenied => {
+            s.format("overview_error_access", &[("msg", &io.to_string())])
+        }
+        _ => s.format("overview_error_read", &[("msg", &err.to_string())]),
     }
 }
 
@@ -1726,6 +2385,8 @@ fn apply_events(state: &mut AppState, events: Vec<WorkerEvent>) {
                 reload_journal(state);
                 state.journal_selected_id = Some(operation.id.clone());
                 normalize_journal_selection(state);
+                // The overview reflects the file system: rescan on next visit.
+                reset_overview_state(state);
             }
             WorkerEvent::ExecuteDone(Err(err)) => {
                 state.job = None;
@@ -1745,6 +2406,7 @@ fn apply_events(state: &mut AppState, events: Vec<WorkerEvent>) {
                 reload_journal(state);
                 state.journal_selected_id = Some(operation.id.clone());
                 normalize_journal_selection(state);
+                reset_overview_state(state);
             }
             WorkerEvent::UndoDone(Err(err)) => {
                 state.job = None;
@@ -1754,6 +2416,29 @@ fn apply_events(state: &mut AppState, events: Vec<WorkerEvent>) {
                 state.progress_current = None;
                 state.journal_result = Some((format_error(state.language, &err), 3));
                 reload_journal(state);
+                reset_overview_state(state);
+            }
+            WorkerEvent::OverviewDone { folder_key, result } => {
+                if state.overview_request_key.as_deref() == Some(folder_key.as_str()) {
+                    state.overview_loading = false;
+                    state.overview_request_key = None;
+                    match result {
+                        Ok(tree) => {
+                            state.overview_error = None;
+                            state.overview_loaded_key = Some(folder_key);
+                            apply_overview_tree(state, tree);
+                        }
+                        Err(err) => {
+                            let s = Strings::load(state.language);
+                            state.overview = None;
+                            state.overview_loaded_key = None;
+                            state.overview_selected_day = None;
+                            state.overview_day = None;
+                            state.overview_selected_entry = None;
+                            state.overview_error = Some(format_overview_error(&s, &err));
+                        }
+                    }
+                }
             }
         }
     }
@@ -2222,6 +2907,159 @@ fn refresh_all(app: &AppWindow, state: &AppState) {
         app.set_result_kind(0);
     }
 
+    // ----- Overview tab -------------------------------------------------
+    app.set_overview_has_folders(!folders.is_empty());
+    app.set_overview_loading(state.overview_loading);
+    app.set_overview_can_refresh(state.selected.is_some());
+    app.set_overview_status_text(SharedString::from(if state.overview_loading {
+        s.text("overview_loading")
+    } else {
+        String::new()
+    }));
+    let overview_error = state.overview_error.clone().unwrap_or_default();
+    app.set_overview_has_error(!overview_error.is_empty());
+    app.set_overview_error_text(SharedString::from(overview_error));
+    let overview_folder_language = state
+        .selected
+        .as_ref()
+        .and_then(|path| state.config.folder(path))
+        .map(|settings| settings.folder_language)
+        .unwrap_or(FolderLanguage::Ru);
+    let overview_tree = state.overview.as_ref();
+    let overview_has_tree = overview_tree.is_some_and(|tree| !tree.years.is_empty());
+    app.set_overview_has_tree(overview_has_tree);
+    app.set_overview_is_empty(
+        overview_tree.is_some() && !overview_has_tree && !state.overview_loading,
+    );
+    app.set_overview_stats_text(SharedString::from(
+        overview_tree
+            .map(|tree| {
+                s.format(
+                    "overview_total",
+                    &[
+                        ("items", &tree.item_count.to_string()),
+                        ("size", &format_size(tree.total_size)),
+                    ],
+                )
+            })
+            .unwrap_or_default(),
+    ));
+    let overview_rows = overview_tree
+        .map(|tree| {
+            build_overview_tree_rows(
+                tree,
+                &state.overview_expanded_years,
+                &state.overview_expanded_months,
+                state.overview_selected_day,
+            )
+        })
+        .unwrap_or_default();
+    app.set_overview_tree_rows(ModelRc::new(VecModel::from(overview_rows)));
+
+    let overview_day = state.overview_day.as_ref();
+    let overview_crumbs: Vec<SharedString> = match (state.overview_selected_day, overview_day) {
+        (Some((year, month, day)), Some(_)) => vec![
+            SharedString::from(format!("{year:04}")),
+            SharedString::from(format!("{month:02}")),
+            SharedString::from(format!("{day:02}")),
+        ],
+        _ => Vec::new(),
+    };
+    app.set_overview_crumbs(ModelRc::new(VecModel::from(overview_crumbs)));
+    app.set_overview_day_totals_text(SharedString::from(
+        overview_day
+            .map(|day| {
+                s.format(
+                    "overview_day_totals",
+                    &[
+                        ("items", &day.entries.len().to_string()),
+                        ("size", &format_size(day.total_size)),
+                    ],
+                )
+            })
+            .unwrap_or_default(),
+    ));
+    app.set_overview_has_day(overview_day.is_some());
+    if let Some(day) = overview_day {
+        let (chips, filter_index, chips_width) = build_overview_chips(
+            day,
+            &s,
+            overview_folder_language,
+            state.overview_type_filter,
+        );
+        app.set_overview_type_chips(ModelRc::new(VecModel::from(chips)));
+        app.set_overview_type_filter(filter_index);
+        app.set_overview_chips_width(chips_width);
+        let filter = state.overview_type_filter;
+        let filtered: Vec<&DayEntry> = day
+            .entries
+            .iter()
+            .filter(|entry| filter.is_none_or(|ty| entry.file_type == ty))
+            .collect();
+        let total = filtered.len();
+        let shown = total.min(state.overview_day_limit);
+        let selected_index = state
+            .overview_selected_entry
+            .as_ref()
+            .and_then(|selected| {
+                filtered
+                    .iter()
+                    .take(shown)
+                    .position(|entry| &entry.path == selected)
+            })
+            .map(|index| index as i32)
+            .unwrap_or(-1);
+        let day_rows: Vec<OverviewDayRow> = filtered
+            .iter()
+            .take(shown)
+            .map(|entry| OverviewDayRow {
+                name: SharedString::from(entry.name.clone()),
+                kind: SharedString::from(if entry.is_dir {
+                    FileType::Folders.folder_name(overview_folder_language)
+                } else {
+                    entry.file_type.folder_name(overview_folder_language)
+                }),
+                size: SharedString::from(format_size(entry.size)),
+                modified: SharedString::from(format_modified(entry.modified, state.language)),
+                tone: if entry.is_dir { 1 } else { 0 },
+            })
+            .collect();
+        app.set_overview_day_rows(ModelRc::new(VecModel::from(day_rows)));
+        app.set_overview_selected_index(selected_index);
+        app.set_overview_has_selected(selected_index >= 0);
+        app.set_overview_has_more(shown < total);
+        app.set_overview_note_text(SharedString::from(if shown < total {
+            format!("{}: {} / {}", s.get("sort_shown"), shown, total)
+        } else {
+            String::new()
+        }));
+        let empty_text = if day.entries.is_empty() {
+            s.text("overview_day_empty")
+        } else if total == 0 {
+            s.text("overview_type_empty")
+        } else {
+            String::new()
+        };
+        app.set_overview_day_empty_text(SharedString::from(empty_text));
+    } else {
+        app.set_overview_type_chips(ModelRc::new(VecModel::from(Vec::<OverviewChip>::new())));
+        app.set_overview_type_filter(0);
+        app.set_overview_chips_width(0.0);
+        app.set_overview_day_rows(ModelRc::new(VecModel::from(Vec::<OverviewDayRow>::new())));
+        app.set_overview_selected_index(-1);
+        app.set_overview_has_selected(false);
+        app.set_overview_has_more(false);
+        app.set_overview_note_text(SharedString::default());
+        app.set_overview_day_empty_text(SharedString::default());
+    }
+    if let Some((text, kind)) = &state.overview_result {
+        app.set_overview_result_text(SharedString::from(text.clone()));
+        app.set_overview_result_kind(*kind);
+    } else {
+        app.set_overview_result_text(SharedString::default());
+        app.set_overview_result_kind(0);
+    }
+
     // ----- Settings tab -------------------------------------------------
     app.set_settings_folder_count(folders.len() as i32);
     app.set_settings_folder_index(selected_index as i32);
@@ -2425,4 +3263,223 @@ fn refresh_all(app: &AppWindow, state: &AppState) {
         app.set_journal_result_kind(0);
     }
     app.set_journal_undo_busy(state.job == Some(JobKind::Undo) && busy);
+}
+
+#[cfg(test)]
+mod overview_tests {
+    use super::*;
+    use sorter_core::overview::{DayNode, MonthNode, YearNode};
+
+    fn sample_tree() -> OverviewTree {
+        OverviewTree {
+            parent: PathBuf::from("D:/Downloads"),
+            years: vec![
+                YearNode {
+                    year: 2026,
+                    months: vec![
+                        MonthNode {
+                            month: 12,
+                            days: vec![
+                                DayNode {
+                                    day: 21,
+                                    path: PathBuf::from("D:/Downloads/2026/12/21"),
+                                    item_count: 7,
+                                    total_size: 1024,
+                                },
+                                DayNode {
+                                    day: 5,
+                                    path: PathBuf::from("D:/Downloads/2026/12/05"),
+                                    item_count: 1,
+                                    total_size: 100,
+                                },
+                            ],
+                            item_count: 8,
+                            total_size: 1124,
+                        },
+                        MonthNode {
+                            month: 11,
+                            days: vec![DayNode {
+                                day: 30,
+                                path: PathBuf::from("D:/Downloads/2026/11/30"),
+                                item_count: 2,
+                                total_size: 200,
+                            }],
+                            item_count: 2,
+                            total_size: 200,
+                        },
+                    ],
+                    item_count: 10,
+                    total_size: 1324,
+                },
+                YearNode {
+                    year: 2025,
+                    months: vec![MonthNode {
+                        month: 1,
+                        days: vec![DayNode {
+                            day: 5,
+                            path: PathBuf::from("D:/Downloads/2025/01/05"),
+                            item_count: 1,
+                            total_size: 50,
+                        }],
+                        item_count: 1,
+                        total_size: 50,
+                    }],
+                    item_count: 1,
+                    total_size: 50,
+                },
+            ],
+            item_count: 11,
+            total_size: 1374,
+        }
+    }
+
+    #[test]
+    fn flatten_respects_expansion_state() {
+        let tree = sample_tree();
+        let mut years = BTreeSet::new();
+        let mut months = BTreeSet::new();
+        assert_eq!(
+            flatten_overview(&tree, &years, &months),
+            vec![OverviewNodeRef::Year(2026), OverviewNodeRef::Year(2025)]
+        );
+
+        years.insert(2026);
+        assert_eq!(
+            flatten_overview(&tree, &years, &months),
+            vec![
+                OverviewNodeRef::Year(2026),
+                OverviewNodeRef::Month(2026, 12),
+                OverviewNodeRef::Month(2026, 11),
+                OverviewNodeRef::Year(2025)
+            ]
+        );
+
+        months.insert((2026, 12));
+        years.insert(2025);
+        months.insert((2025, 1));
+        assert_eq!(
+            flatten_overview(&tree, &years, &months),
+            vec![
+                OverviewNodeRef::Year(2026),
+                OverviewNodeRef::Month(2026, 12),
+                OverviewNodeRef::Day(2026, 12, 21),
+                OverviewNodeRef::Day(2026, 12, 5),
+                OverviewNodeRef::Month(2026, 11),
+                OverviewNodeRef::Year(2025),
+                OverviewNodeRef::Month(2025, 1),
+                OverviewNodeRef::Day(2025, 1, 5),
+            ]
+        );
+    }
+
+    #[test]
+    fn tree_rows_match_flattened_nodes_and_mark_selection() {
+        let tree = sample_tree();
+        let years: BTreeSet<u32> = [2026, 2025].into_iter().collect();
+        let months: BTreeSet<(u32, u32)> = [(2026, 12), (2025, 1)].into_iter().collect();
+        let rows = build_overview_tree_rows(&tree, &years, &months, Some((2026, 12, 5)));
+        let labels: Vec<&str> = rows.iter().map(|row| row.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec!["2026", "12", "21", "05", "11", "2025", "01", "05"]
+        );
+        let kinds: Vec<i32> = rows.iter().map(|row| row.kind).collect();
+        assert_eq!(kinds, vec![0, 1, 2, 2, 1, 0, 1, 2]);
+        let depths: Vec<i32> = rows.iter().map(|row| row.depth).collect();
+        assert_eq!(depths, vec![0, 1, 2, 2, 1, 0, 1, 2]);
+
+        assert_eq!(rows[0].count.as_str(), "(10)");
+        assert_eq!(rows[0].size.as_str(), "1.3 KB");
+        assert!(rows[0].expanded);
+        assert_eq!(rows[1].count.as_str(), "(8)");
+        assert_eq!(rows[1].size.as_str(), "1.1 KB");
+        assert!(rows[1].expanded);
+        assert_eq!(rows[2].size.as_str(), "1.0 KB");
+        assert!(!rows[2].selected);
+        assert!(rows[3].selected, "selected day must be highlighted");
+        assert!(!rows[4].expanded);
+        assert_eq!(rows[5].count.as_str(), "(1)");
+        assert_eq!(rows[5].size.as_str(), "50 B");
+
+        let collapsed = build_overview_tree_rows(&tree, &BTreeSet::new(), &BTreeSet::new(), None);
+        assert_eq!(collapsed.len(), 2);
+        assert!(collapsed.iter().all(|row| !row.expanded && !row.selected));
+    }
+
+    #[test]
+    fn chips_use_counts_filter_order_and_folder_language() {
+        let day = DayContents {
+            path: PathBuf::from("D:/Downloads/2026/12/21"),
+            entries: vec![
+                DayEntry {
+                    name: "a.jpg".to_owned(),
+                    path: PathBuf::from("a.jpg"),
+                    file_type: FileType::Photo,
+                    is_dir: false,
+                    size: 10,
+                    modified: None,
+                },
+                DayEntry {
+                    name: "b.png".to_owned(),
+                    path: PathBuf::from("b.png"),
+                    file_type: FileType::Photo,
+                    is_dir: false,
+                    size: 20,
+                    modified: None,
+                },
+                DayEntry {
+                    name: "note.txt".to_owned(),
+                    path: PathBuf::from("note.txt"),
+                    file_type: FileType::Documents,
+                    is_dir: false,
+                    size: 5,
+                    modified: None,
+                },
+                DayEntry {
+                    name: "Project".to_owned(),
+                    path: PathBuf::from("Project"),
+                    file_type: FileType::Folders,
+                    is_dir: true,
+                    size: 0,
+                    modified: None,
+                },
+            ],
+            total_size: 35,
+        };
+        let ru = Strings::load(Language::Ru);
+        let (chips, filter_index, total_width) =
+            build_overview_chips(&day, &ru, FolderLanguage::Ru, Some(FileType::Documents));
+        let labels: Vec<&str> = chips.iter().map(|chip| chip.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec![
+                "Все (4)",
+                "Фото (2)",
+                "Текстовые документы (1)",
+                "Папки (1)"
+            ]
+        );
+        assert_eq!(filter_index, 2);
+        let widths: Vec<i32> = chips.iter().map(|chip| chip.width).collect();
+        assert_eq!(
+            widths,
+            vec![
+                chip_width("Все (4)"),
+                chip_width("Фото (2)"),
+                chip_width("Текстовые документы (1)"),
+                chip_width("Папки (1)")
+            ]
+        );
+        let expected_width: f32 = 4.0
+            + widths.iter().map(|width| *width as f32).sum::<f32>()
+            + 6.0 * (chips.len() as f32 - 1.0);
+        assert!((total_width - expected_width).abs() < 0.01);
+
+        // Selecting "all" and falling back to index 0 when the type is absent.
+        let (_, all_index, _) = build_overview_chips(&day, &ru, FolderLanguage::Ru, None);
+        assert_eq!(all_index, 0);
+        let (_, missing_index, _) =
+            build_overview_chips(&day, &ru, FolderLanguage::Ru, Some(FileType::Video));
+        assert_eq!(missing_index, 0);
+    }
 }
