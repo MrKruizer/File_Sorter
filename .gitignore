@@ -18,6 +18,13 @@ opencode.json
 opencode.jsonc
 docs/extensions/
 
+# Assistant working documents (local only; public copies: STATUS.md, ROADMAP.md, CODE_MAP.md)
+docs/MEMORY.md
+docs/TASKS.md
+docs/tasks.json
+docs/PROJECT_MAP.md
+docs/PROJECT_STATE.md
+
 # Machine-specific config (keep local; see docs/DEVELOPMENT.md)
 .cargo/config.toml
 

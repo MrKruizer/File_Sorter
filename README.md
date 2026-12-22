@@ -94,9 +94,9 @@ cargo run -p sorter-app
 
 - [Требования](docs/REQUIREMENTS.md) — согласованное описание продукта.
 - [Дизайн и ADR](docs/design/000-index.md) — архитектура, хранилище, безопасность и откат, поиск/индекс, типы файлов, UI.
-- [Карта проекта](docs/PROJECT_MAP.md) и [текущее состояние](docs/PROJECT_STATE.md).
-- [План задач](docs/TASKS.md).
-- [Разработка](docs/DEVELOPMENT.md) — сборка, тесты, структура, расширения разработки.
+- [Текущий статус](docs/STATUS.md) и [план развития](docs/ROADMAP.md).
+- [Карта кода](docs/CODE_MAP.md).
+- [Разработка](docs/DEVELOPMENT.md) — сборка, тесты, структура, совместимость.
 - [Сторонние компоненты](docs/THIRD_PARTY.md).
 
 ## Участие в разработке
