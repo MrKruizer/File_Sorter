@@ -39,7 +39,6 @@ impl PathBlockKind {
 pub struct PathBlock {
     pub kind: PathBlockKind,
     pub path: PathBuf,
-    pub overridable: bool,
 }
 
 impl PathBlock {
@@ -68,22 +67,18 @@ impl PathGuard {
 
     /// Checks that `path` may be used as a sorting parent.
     ///
-    /// Program Files is blocked unless `allow_program_files` is true; all other
-    /// blocked locations cannot be overridden.
-    pub fn check(&self, path: &Path, allow_program_files: bool) -> Result<(), PathBlock> {
+    /// All blocked locations are blocked unconditionally. In particular
+    /// Program Files / Program Files (x86) can never be allowed.
+    pub fn check(&self, path: &Path) -> Result<(), PathBlock> {
         let target = normalize_path(path);
 
         #[cfg(windows)]
         {
-            self.check_windows(&target, allow_program_files)?;
+            self.check_windows(&target)?;
         }
         #[cfg(unix)]
         {
             self.check_unix(&target)?;
-        }
-        #[cfg(not(any(windows, unix)))]
-        {
-            let _ = allow_program_files;
         }
 
         if let Some(app_data) = &self.app_data_dir {
@@ -91,7 +86,6 @@ impl PathGuard {
                 return Err(PathBlock {
                     kind: PathBlockKind::AppDataDir,
                     path: target,
-                    overridable: false,
                 });
             }
         }
@@ -99,52 +93,51 @@ impl PathGuard {
     }
 
     #[cfg(windows)]
-    fn check_windows(&self, target: &Path, allow_program_files: bool) -> Result<(), PathBlock> {
-        let block = |kind: PathBlockKind, overridable: bool| PathBlock {
+    fn check_windows(&self, target: &Path) -> Result<(), PathBlock> {
+        let block = |kind: PathBlockKind| PathBlock {
             kind,
             path: target.to_path_buf(),
-            overridable,
         };
 
         if let Some(root) = env_path("SystemRoot").or_else(|| env_path("WINDIR")) {
             if is_under_or_eq(target, &root) {
-                return Err(block(PathBlockKind::WindowsDir, false));
+                return Err(block(PathBlockKind::WindowsDir));
             }
         }
 
         if let Some(root) = env_path("ProgramData") {
             if is_under_or_eq(target, &root) {
-                return Err(block(PathBlockKind::ProgramData, false));
+                return Err(block(PathBlockKind::ProgramData));
             }
         }
 
         for var in ["APPDATA", "LOCALAPPDATA"] {
             if let Some(root) = env_path(var) {
                 if is_under_or_eq(target, &root) {
-                    return Err(block(PathBlockKind::AppData, false));
+                    return Err(block(PathBlockKind::AppData));
                 }
             }
         }
         if let Some(profile) = env_path("USERPROFILE") {
             if is_under_or_eq(target, &profile.join("AppData")) {
-                return Err(block(PathBlockKind::AppData, false));
+                return Err(block(PathBlockKind::AppData));
             }
         }
 
         if is_drive_root(target) {
-            return Err(block(PathBlockKind::DriveRoot, false));
+            return Err(block(PathBlockKind::DriveRoot));
         }
 
         if let Some(profile) = env_path("USERPROFILE") {
             if same_path(target, &profile) {
-                return Err(block(PathBlockKind::UserProfile, false));
+                return Err(block(PathBlockKind::UserProfile));
             }
         }
         let users_root = env_path("SystemDrive")
             .unwrap_or_else(|| PathBuf::from(r"C:\"))
             .join("Users");
         if same_path(target, &users_root) {
-            return Err(block(PathBlockKind::UserProfile, false));
+            return Err(block(PathBlockKind::UserProfile));
         }
 
         const SYSTEM_NAMES: &[&str] = &[
@@ -159,17 +152,11 @@ impl PathGuard {
             let text = component.as_os_str().to_string_lossy().to_lowercase();
             SYSTEM_NAMES.contains(&text.as_str())
         }) {
-            return Err(block(PathBlockKind::SystemName, false));
+            return Err(block(PathBlockKind::SystemName));
         }
 
-        if !allow_program_files {
-            for var in ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"] {
-                if let Some(root) = env_path(var) {
-                    if is_under_or_eq(target, &root) {
-                        return Err(block(PathBlockKind::ProgramFiles, true));
-                    }
-                }
-            }
+        if is_program_files(target) {
+            return Err(block(PathBlockKind::ProgramFiles));
         }
         Ok(())
     }
@@ -179,7 +166,6 @@ impl PathGuard {
         let block = |kind: PathBlockKind| PathBlock {
             kind,
             path: target.to_path_buf(),
-            overridable: false,
         };
         if same_path(target, Path::new("/")) {
             return Err(block(PathBlockKind::RootDir));
@@ -213,6 +199,106 @@ impl PathGuard {
             }
         }
         Ok(())
+    }
+}
+
+/// Roots of the Windows Program Files directories (empty on other platforms).
+///
+/// Includes the environment roots (`ProgramFiles`, `ProgramFiles(x86)`,
+/// `ProgramW6432`) and the conventional `%SystemDrive%\Program Files` /
+/// `%SystemDrive%\Program Files (x86)` fallbacks.
+pub fn program_files_roots() -> Vec<PathBuf> {
+    #[cfg(windows)]
+    {
+        let mut roots: Vec<PathBuf> = Vec::new();
+        for var in ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"] {
+            if let Some(root) = env_path(var) {
+                push_unique_root(&mut roots, root);
+            }
+        }
+        let system_drive = env_path("SystemDrive").unwrap_or_else(|| PathBuf::from(r"C:\"));
+        for name in ["Program Files", "Program Files (x86)"] {
+            push_unique_root(&mut roots, normalize_path(&system_drive.join(name)));
+        }
+        roots
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+#[cfg(windows)]
+fn push_unique_root(roots: &mut Vec<PathBuf>, root: PathBuf) {
+    if !roots.iter().any(|existing| same_path(existing, &root)) {
+        roots.push(root);
+    }
+}
+
+/// True when `path` is a Program Files root or inside one (Windows only).
+///
+/// Such folders contain installed programs, services and PATH targets, so
+/// Sorter never allows sorting them.
+pub fn is_program_files(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let target = normalize_path(path);
+        program_files_roots()
+            .iter()
+            .any(|root| is_under_or_eq(&target, root))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// Missing directories in the current `PATH` located under Program Files.
+///
+/// An old Sorter version could have moved files/folders out of Program Files;
+/// missing PATH directories are reported in the UI as a warning. The
+/// environment is never modified.
+pub fn missing_program_files_path_entries() -> Vec<PathBuf> {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return Vec::new();
+    };
+    missing_program_files_entries(std::env::split_paths(&path_var))
+}
+
+/// Pure helper for [`missing_program_files_path_entries`].
+///
+/// `entries` are raw PATH entries (possibly quoted or with surrounding spaces).
+/// Only non-existing directories under Program Files are returned; duplicates
+/// are removed case-insensitively on Windows.
+pub fn missing_program_files_entries<I>(entries: I) -> Vec<PathBuf>
+where
+    I: IntoIterator<Item = PathBuf>,
+{
+    #[cfg(windows)]
+    {
+        let mut missing: Vec<PathBuf> = Vec::new();
+        for raw in entries {
+            let text = raw.to_string_lossy();
+            let trimmed = text.trim().trim_matches('"').trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let entry = PathBuf::from(trimmed);
+            if !is_program_files(&entry) || entry.is_dir() {
+                continue;
+            }
+            if missing.iter().any(|existing| same_path(existing, &entry)) {
+                continue;
+            }
+            missing.push(entry);
+        }
+        missing
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = entries;
+        Vec::new()
     }
 }
 
@@ -272,7 +358,7 @@ mod tests {
         let app_data = base.path().join("appdata");
         let guard = PathGuard::new(&app_data);
         let allowed = base.path().join("Downloads");
-        assert!(guard.check(&allowed, false).is_ok());
+        assert!(guard.check(&allowed).is_ok());
     }
 
     #[test]
@@ -282,15 +368,15 @@ mod tests {
         let guard = PathGuard::new(&app_data);
         let inside = app_data.join("nested");
         let block = guard
-            .check(&inside, false)
+            .check(&inside)
             .expect_err("inside app data must be blocked");
         assert_eq!(block.kind, PathBlockKind::AppDataDir);
         let block = guard
-            .check(&app_data, false)
+            .check(&app_data)
             .expect_err("app data itself must be blocked");
         assert_eq!(block.kind, PathBlockKind::AppDataDir);
         let block = guard
-            .check(base.path(), false)
+            .check(base.path())
             .expect_err("ancestor of app data must be blocked");
         assert_eq!(block.kind, PathBlockKind::AppDataDir);
     }
@@ -304,18 +390,17 @@ mod tests {
         let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
         let windows = Path::new(&system_root);
         let block = guard
-            .check(&windows.join("System32"), false)
+            .check(&windows.join("System32"))
             .expect_err("System32 must be blocked");
         assert_eq!(block.kind, PathBlockKind::WindowsDir);
-        assert!(!block.overridable);
         assert!(
-            guard.check(&windows.join("System32"), true).is_err(),
+            guard.check(&windows.join("System32")).is_err(),
             "Windows cannot be overridden"
         );
 
         let drive_root = Path::new(r"C:\");
         let block = guard
-            .check(drive_root, false)
+            .check(drive_root)
             .expect_err("drive root must be blocked");
         assert_eq!(block.kind, PathBlockKind::DriveRoot);
 
@@ -323,32 +408,42 @@ mod tests {
             std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".to_owned()),
         );
         let block = guard
-            .check(&program_data.join("SorterTest"), true)
+            .check(&program_data.join("SorterTest"))
             .expect_err("ProgramData is never allowed");
         assert_eq!(block.kind, PathBlockKind::ProgramData);
 
+        // Program Files and Program Files (x86) are always blocked (T-020).
         let program_files = PathBuf::from(
             std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".to_owned()),
         );
         let block = guard
-            .check(&program_files.join("SorterTest"), false)
-            .expect_err("Program Files blocked by default");
+            .check(&program_files)
+            .expect_err("Program Files root must be blocked");
         assert_eq!(block.kind, PathBlockKind::ProgramFiles);
-        assert!(block.overridable);
-        assert!(
-            guard.check(&program_files.join("SorterTest"), true).is_ok(),
-            "Program Files may be allowed explicitly"
-        );
+        let block = guard
+            .check(&program_files.join("SorterTest"))
+            .expect_err("Program Files children must be blocked");
+        assert_eq!(block.kind, PathBlockKind::ProgramFiles);
+        assert!(is_program_files(&program_files.join("SorterTest")));
+        assert!(!is_program_files(base.path()));
+
+        if let Some(x86) = env_path("ProgramFiles(x86)") {
+            let block = guard
+                .check(&x86.join("SorterTest"))
+                .expect_err("Program Files (x86) children must be blocked");
+            assert_eq!(block.kind, PathBlockKind::ProgramFiles);
+            assert!(is_program_files(&x86.join("SorterTest")));
+        }
 
         let profile = PathBuf::from(
             std::env::var("USERPROFILE").unwrap_or_else(|_| r"C:\Users\admin".to_owned()),
         );
         let block = guard
-            .check(&profile, false)
+            .check(&profile)
             .expect_err("profile root must be blocked");
         assert_eq!(block.kind, PathBlockKind::UserProfile);
         assert!(
-            guard.check(&profile.join("Downloads"), false).is_ok(),
+            guard.check(&profile.join("Downloads")).is_ok(),
             "profile subfolders are allowed"
         );
 
@@ -356,15 +451,36 @@ mod tests {
             Path::new(&std::env::var("SystemDrive").unwrap_or_else(|_| r"C:".to_owned()))
                 .join("Users");
         let block = guard
-            .check(&users_root, false)
+            .check(&users_root)
             .expect_err("C:\\Users must be blocked");
         assert_eq!(block.kind, PathBlockKind::UserProfile);
 
         let recycle = drive_root.join("$Recycle.Bin");
         let block = guard
-            .check(&recycle, false)
+            .check(&recycle)
             .expect_err("Recycle Bin must be blocked");
         assert_eq!(block.kind, PathBlockKind::SystemName);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn missing_program_files_path_entries_ignore_existing_and_outside_paths() {
+        let base = tempfile::tempdir().expect("tempdir");
+        let program_files: PathBuf = std::env::var("ProgramFiles")
+            .unwrap_or_else(|_| r"C:\Program Files".to_owned())
+            .into();
+        let missing = program_files.join("__sorter_missing_test_dir__");
+        let quoted = format!("\"{}\"", missing.display());
+        let entries = vec![
+            base.path().to_path_buf(),
+            program_files.clone(),
+            missing.clone(),
+            PathBuf::from(quoted),
+            PathBuf::from("   "),
+        ];
+        let found = missing_program_files_entries(entries);
+        assert_eq!(found.len(), 1, "found: {found:?}");
+        assert_eq!(found[0], missing);
     }
 
     #[cfg(unix)]
@@ -373,25 +489,22 @@ mod tests {
         let base = tempfile::tempdir().expect("tempdir");
         let guard = PathGuard::new(base.path().join("appdata"));
         assert_eq!(
-            guard.check(Path::new("/"), false).expect_err("root").kind,
+            guard.check(Path::new("/")).expect_err("root").kind,
             PathBlockKind::RootDir
         );
         assert_eq!(
-            guard
-                .check(Path::new("/home"), false)
-                .expect_err("home")
-                .kind,
+            guard.check(Path::new("/home")).expect_err("home").kind,
             PathBlockKind::HomeDir
         );
         for root in ["/etc", "/usr", "/var", "/etc/passwd", "/usr/local/bin"] {
             assert!(
-                guard.check(Path::new(root), false).is_err(),
+                guard.check(Path::new(root)).is_err(),
                 "{root} must be blocked"
             );
         }
-        assert!(guard
-            .check(Path::new("/home/someone/Downloads"), false)
-            .is_ok());
-        assert!(guard.check(Path::new("/tmp/sorter-test"), false).is_ok());
+        assert!(guard.check(Path::new("/home/someone/Downloads")).is_ok());
+        assert!(guard.check(Path::new("/tmp/sorter-test")).is_ok());
+        assert!(!is_program_files(Path::new("/usr/bin")));
+        assert!(missing_program_files_entries([PathBuf::from("/usr/bin")]).is_empty());
     }
 }

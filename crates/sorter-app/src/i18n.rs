@@ -196,8 +196,6 @@ pub fn apply_language(app: &AppWindow, language: Language) {
     app.set_t_settings_remove_folder(s.get("settings_remove_folder").into());
     app.set_t_settings_saving(s.get("settings_saving").into());
     app.set_t_settings_saved(s.get("settings_saved").into());
-    app.set_t_settings_pf_allow(s.get("settings_pf_allow").into());
-    app.set_t_settings_pf_warning(s.get("settings_pf_warning").into());
     app.set_t_settings_folder_missing(s.get("settings_folder_missing").into());
     app.set_t_settings_interface(s.get("settings_interface").into());
     app.set_t_settings_language(s.get("settings_language").into());

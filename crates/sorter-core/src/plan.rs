@@ -596,6 +596,45 @@ mod tests {
     }
 
     #[test]
+    fn files_outside_include_filter_target_other_folder() {
+        let (_base, parent, guard) = setup();
+        let txt = parent.join("a.txt");
+        write_file(&txt, b"text");
+        set_mtime(&txt, 1_600_000_000);
+        let bin = parent.join("data.bin");
+        write_file(&bin, b"binary");
+        set_mtime(&bin, 1_600_000_000);
+        let excluded = parent.join("secret.log");
+        write_file(&excluded, b"log");
+        set_mtime(&excluded, 1_600_000_000);
+
+        let mut settings = FolderSettings::new(&parent);
+        settings.include_globs = vec!["*.txt".to_owned()];
+        settings.exclude_globs = vec!["secret*".to_owned()];
+        let plan = build_plan(&parent, &settings, &guard).expect("plan");
+
+        let txt_item = item(&plan, "a.txt");
+        assert_eq!(txt_item.file_type, FileType::Documents);
+        assert!(txt_item.target.ends_with("Текстовые документы/a.txt"));
+
+        let bin_item = item(&plan, "data.bin");
+        assert_eq!(bin_item.file_type, FileType::Other);
+        assert_eq!(bin_item.resolution, Resolution::Move);
+        assert!(
+            bin_item
+                .final_target
+                .as_deref()
+                .is_some_and(|path| path.ends_with("Прочее/data.bin")),
+            "unexpected target: {:?}",
+            bin_item.final_target
+        );
+        assert!(
+            plan.skipped.iter().any(|entry| entry.name == "secret.log"),
+            "excluded file must stay in place"
+        );
+    }
+
+    #[test]
     fn skip_policy_marks_conflict_as_skipped() {
         let (_base, parent, guard) = setup();
         let source = parent.join("a.txt");

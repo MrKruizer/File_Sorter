@@ -59,7 +59,7 @@ crates/
       paths.rs                 # каталог данных, portable-режим, хэш пути
       classify.rs              # FileType, таблица расширений, overrides
       date_source.rs           # modified/created/accessed/exif
-      path_guard.rs            # системные/запрещённые пути, Program Files override
+      path_guard.rs            # системные/запрещённые пути, полный запрет Program Files, аудит PATH
       temp_pair.rs             # связывание временных файлов с постоянными
       scan.rs                  # обход папки, hidden/system, сбор кандидатов
       plan.rs                  # SortPlan, PlanItem, конфликты, rename/skip/overwrite/ask

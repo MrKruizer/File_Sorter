@@ -8,6 +8,7 @@ use crate::fsutil::{file_mtime_ns, move_single, sha256_file};
 use crate::journal::{
     timestamp_now, ItemState, Journal, JournalItem, OperationKind, OperationRecord, OperationStatus,
 };
+use crate::path_guard::is_program_files;
 use crate::paths::DataPaths;
 use crate::scan::EntryKind;
 
@@ -79,6 +80,24 @@ fn undo_template(item: &JournalItem) -> JournalItem {
         };
     }
     clone
+}
+
+/// Sort operations inside Program Files / Program Files (x86) that still have
+/// moved items which can be restored by undo.
+///
+/// Older Sorter versions could be configured to sort Program Files; moved
+/// files may be referenced by `PATH` or installed applications. The UI warns
+/// about these operations and lets the user undo them (undo only restores
+/// files, so it is allowed even though Program Files is blocked for sorting).
+pub fn program_files_operations(operations: &[OperationRecord]) -> Vec<&OperationRecord> {
+    operations
+        .iter()
+        .filter(|op| {
+            op.kind == OperationKind::Sort
+                && is_program_files(&op.parent)
+                && undo_block_reason(op).is_none()
+        })
+        .collect()
 }
 
 fn eligible_for_undo(item: &JournalItem) -> bool {
@@ -780,6 +799,81 @@ mod tests {
             Vec::new(),
         ))
         .is_some());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn program_files_operations_select_only_restorable_sort_operations() {
+        use crate::scan::EntryKind;
+
+        let make = |id: &str, kind: OperationKind, parent: &str, state: ItemState| {
+            let item = JournalItem {
+                n: 1,
+                source: std::path::PathBuf::from(r"C:\Program Files\Vendor\app.exe"),
+                target: std::path::PathBuf::from(
+                    r"C:\Program Files\Vendor\2026\01\01\Программы\app.exe",
+                ),
+                kind: EntryKind::File,
+                size: 1,
+                mtime_ns: None,
+                state,
+                error: None,
+                backup: None,
+                sha256: None,
+                attachments: Vec::new(),
+            };
+            let mut op = OperationRecord::new(
+                id.to_owned(),
+                kind,
+                None,
+                std::path::PathBuf::from(parent),
+                ConflictPolicy::Ask,
+                vec![item],
+            );
+            op.status = OperationStatus::Completed;
+            op
+        };
+
+        let legacy_pf = make(
+            "20260101-000000-aaaa",
+            OperationKind::Sort,
+            r"C:\Program Files\Vendor",
+            ItemState::Moved,
+        );
+        let legacy_x86 = make(
+            "20260101-000000-bbbb",
+            OperationKind::Sort,
+            r"C:\Program Files (x86)\Vendor",
+            ItemState::Moved,
+        );
+        let regular = make(
+            "20260101-000000-cccc",
+            OperationKind::Sort,
+            r"D:\Downloads",
+            ItemState::Moved,
+        );
+        let undone = make(
+            "20260101-000000-dddd",
+            OperationKind::Sort,
+            r"C:\Program Files\Vendor",
+            ItemState::Undone,
+        );
+        let undo_op = make(
+            "20260101-000000-eeee",
+            OperationKind::Undo,
+            r"C:\Program Files\Vendor",
+            ItemState::Moved,
+        );
+        let operations = vec![
+            legacy_pf.clone(),
+            legacy_x86.clone(),
+            regular,
+            undone,
+            undo_op,
+        ];
+        let found = program_files_operations(&operations);
+        let ids: Vec<&str> = found.iter().map(|op| op.id.as_str()).collect();
+        assert_eq!(ids, vec![legacy_pf.id.as_str(), legacy_x86.id.as_str()]);
     }
 
     #[test]

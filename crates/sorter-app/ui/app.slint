@@ -289,8 +289,6 @@ export component AppWindow inherits Window {
     in property <string> t-settings-remove-folder;
     in property <string> t-settings-saving;
     in property <string> t-settings-saved;
-    in property <string> t-settings-pf-allow;
-    in property <string> t-settings-pf-warning;
     in property <string> t-settings-folder-missing;
     in property <string> t-settings-interface;
     in property <string> t-settings-language;
@@ -356,8 +354,6 @@ export component AppWindow inherits Window {
     in property <string> settings-guard-text;
     in property <int> settings-guard-kind: 0;
     in property <bool> settings-missing: false;
-    in property <bool> settings-pf-overridable: false;
-    in property <bool> settings-allow-pf: false;
     in property <int> settings-date-index: 0;
     in property <bool> settings-move-subfolders: true;
     in-out property <string> settings-include-text: "";
@@ -393,6 +389,7 @@ export component AppWindow inherits Window {
     in property <string> journal-undo-note;
     in property <[JournalItemRow]> journal-item-rows;
     in property <string> journal-items-note;
+    in property <string> journal-notice-text;
     in property <string> journal-result-text;
     in property <int> journal-result-kind: 0;
     in property <bool> journal-undo-busy: false;
@@ -426,7 +423,6 @@ export component AppWindow inherits Window {
     callback settings-folder-lang-selected(int);
     callback settings-reset();
     callback settings-remove-requested();
-    callback settings-program-files-requested();
     callback language-selected(int);
 
     callback journal-filter-selected(int);
@@ -1205,28 +1201,6 @@ export component AppWindow inherits Window {
                                         wrap: word-wrap;
                                     }
 
-                                    if root.settings-pf-overridable : Rectangle {
-                                        height: 104px;
-                                        background: #FFF7ED;
-                                        border-radius: 6px;
-                                        border-width: 1px;
-                                        border-color: #F59E0B;
-
-                                        VerticalLayout {
-                                            padding: 10px;
-                                            spacing: 6px;
-                                            alignment: start;
-
-                                            Text { text: root.t-settings-pf-warning; color: #B45309; font-size: 13px; wrap: word-wrap; }
-                                            CheckRow {
-                                                label: root.t-settings-pf-allow;
-                                                checked: root.settings-allow-pf;
-                                                active: !root.busy;
-                                                toggled => { root.settings-program-files-requested(); }
-                                            }
-                                        }
-                                    }
-
                                     if root.settings-missing : Text {
                                         text: root.t-settings-folder-missing;
                                         color: #B45309;
@@ -1579,6 +1553,15 @@ export component AppWindow inherits Window {
                             color: #5D6675;
                             font-size: 12px;
                             overflow: elide;
+                        }
+
+                        // Persistent warning about legacy Program Files operations / PATH
+                        if root.journal-notice-text != "" : Text {
+                            text: root.journal-notice-text;
+                            color: #B45309;
+                            font-size: 13px;
+                            font-weight: 600;
+                            wrap: word-wrap;
                         }
 
                         // Result banner

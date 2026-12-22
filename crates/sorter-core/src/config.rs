@@ -163,7 +163,6 @@ pub struct FolderSettings {
     pub exclude_globs: Vec<String>,
     pub move_subfolders: bool,
     pub type_overrides: BTreeMap<String, String>,
-    pub allow_program_files: bool,
     pub search: SearchSettings,
     pub autosort: AutosortSettings,
 }
@@ -181,7 +180,6 @@ impl Default for FolderSettings {
             exclude_globs: Vec::new(),
             move_subfolders: true,
             type_overrides: BTreeMap::new(),
-            allow_program_files: false,
             search: SearchSettings::default(),
             autosort: AutosortSettings::default(),
         }
@@ -559,6 +557,27 @@ mod tests {
         assert_eq!(folder.path, PathBuf::from("D:/Downloads"));
         assert_eq!(folder.search.max_file_size_mb, 20);
         assert_eq!(loaded.config.ui.window.width, 1200);
+    }
+
+    #[test]
+    fn legacy_allow_program_files_field_is_ignored_and_dropped() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("config.json");
+        fs::write(
+            &file,
+            r#"{"version":1,"folders":{"D:/Downloads":{"allow_program_files":true,"conflict_policy":"skip"}}}"#,
+        )
+        .expect("write");
+        let loaded = load_config(&file);
+        assert!(loaded.notice.is_none());
+        let folder = loaded.config.folders.get("D:/Downloads").expect("folder");
+        assert_eq!(folder.conflict_policy, ConflictPolicy::Skip);
+        save_config(&file, &loaded.config).expect("save");
+        let text = fs::read_to_string(&file).expect("read");
+        assert!(
+            !text.contains("allow_program_files"),
+            "removed override must not be written back: {text}"
+        );
     }
 
     #[test]

@@ -15,18 +15,18 @@ use sorter_core::config::{
 use sorter_core::error::CoreError;
 use sorter_core::execute::{execute_plan, ExecProgress};
 use sorter_core::journal::{ItemState, Journal, OperationRecord, OperationStatus};
-use sorter_core::path_guard::PathGuard;
+use sorter_core::path_guard::{missing_program_files_path_entries, PathGuard};
 use sorter_core::paths::{normalize_path, path_key, DataPaths};
 use sorter_core::plan::{
     build_plan, ConflictChoice, PlanSkipReason, PlanSummary, Resolution, SortPlan,
 };
 use sorter_core::scan::{EntryKind, SkipReason};
-use sorter_core::undo::{undo_block_reason, undo_operation};
+use sorter_core::undo::{program_files_operations, undo_block_reason, undo_operation};
 
 use crate::i18n::{apply_language, policy_labels, Language, Strings};
 use crate::journal_view::{
-    format_timestamp, format_undo_result, item_status, operation_counts_text, operation_title,
-    operation_tone, reason_label, undo_block_label,
+    format_timestamp, format_undo_result, item_status, legacy_program_files_notice,
+    operation_counts_text, operation_title, operation_tone, reason_label, undo_block_label,
 };
 use crate::settings_form::{
     folder_has_other_language_folders, format_globs, parse_globs, parse_number,
@@ -60,7 +60,6 @@ struct SettingsErrors {
 }
 
 enum ConfirmAction {
-    AllowProgramFiles,
     Undo { op_id: String },
     RemoveFolder { path: PathBuf },
 }
@@ -89,7 +88,7 @@ struct AppState {
     settings_saved_note: bool,
     settings_save_error: Option<String>,
     lang_mismatch: bool,
-    // Modal confirmation (Program Files, undo, remove folder)
+    // Modal confirmation (undo, remove folder)
     confirm: Option<ConfirmAction>,
     // Journal tab
     journal: Journal,
@@ -98,6 +97,7 @@ struct AppState {
     journal_selected_id: Option<String>,
     journal_result: Option<(String, i32)>,
     journal_error: Option<String>,
+    missing_program_files_paths: Vec<PathBuf>,
 }
 
 pub struct Controller {
@@ -203,9 +203,30 @@ impl Controller {
             journal_selected_id: None,
             journal_result: None,
             journal_error: None,
+            missing_program_files_paths: missing_program_files_path_entries(),
         };
         reload_journal(&mut state);
         update_lang_mismatch(&mut state);
+        // Old Sorter versions could sort Program Files; surface those operations
+        // and missing PATH entries so the user can undo and restore the files.
+        if let Some(op_id) = program_files_operations(&state.operations)
+            .first()
+            .map(|op| op.id.clone())
+        {
+            state.journal_selected_id = Some(op_id);
+        }
+        if let Some((notice, notice_kind)) = legacy_program_files_notice(
+            state.language,
+            &state.operations,
+            &state.missing_program_files_paths,
+        ) {
+            let previous_kind = state.result.as_ref().map(|(_, kind)| *kind).unwrap_or(0);
+            let text = match state.result.take() {
+                Some((existing, _)) if !existing.is_empty() => format!("{existing} {notice}"),
+                _ => notice,
+            };
+            state.result = Some((text, previous_kind.max(notice_kind)));
+        }
         Self {
             state: Rc::new(RefCell::new(state)),
             timer: Rc::new(Timer::default()),
@@ -386,14 +407,6 @@ impl Controller {
         app.on_settings_remove_requested(move || {
             if let Some(app) = weak.upgrade() {
                 ctrl.settings_remove_requested(&app);
-            }
-        });
-
-        let weak = app.as_weak();
-        let ctrl = Rc::clone(self);
-        app.on_settings_program_files_requested(move || {
-            if let Some(app) = weak.upgrade() {
-                ctrl.settings_program_files_requested(&app);
             }
         });
 
@@ -639,7 +652,7 @@ impl Controller {
                 .cloned()
                 .unwrap_or_else(|| FolderSettings::new(&path));
             let s = Strings::load(state.language);
-            if let Err(block) = state.guard.check(&path, settings.allow_program_files) {
+            if let Err(block) = state.guard.check(&path) {
                 let text = format!(
                     "{}{}",
                     s.get("sort_status_blocked"),
@@ -957,48 +970,6 @@ impl Controller {
         self.refresh(app);
     }
 
-    fn settings_program_files_requested(&self, app: &AppWindow) {
-        {
-            let mut state = self.state.borrow_mut();
-            if state.job.is_some() {
-                return;
-            }
-            let Some(path) = state.selected.clone() else {
-                return;
-            };
-            let allow = state
-                .config
-                .folder(&path)
-                .map(|settings| settings.allow_program_files)
-                .unwrap_or(false);
-            let s = Strings::load(state.language);
-            if allow {
-                if let Some(settings) = state.config.folder_mut(&path) {
-                    settings.allow_program_files = false;
-                }
-                invalidate_plan(&mut state, "sort_settings_changed");
-                if persist(&mut state) {
-                    state.settings_saved_note = true;
-                }
-            } else {
-                let overridable =
-                    matches!(state.guard.check(&path, false), Err(block) if block.overridable);
-                if !overridable {
-                    return;
-                }
-                show_confirm(
-                    app,
-                    &s.text("confirm_program_files_title"),
-                    &s.text("confirm_program_files_message"),
-                    &s.text("confirm_program_files_ok"),
-                    &s.text("confirm_cancel"),
-                );
-                state.confirm = Some(ConfirmAction::AllowProgramFiles);
-            }
-        }
-        self.refresh(app);
-    }
-
     // ----- Journal tab --------------------------------------------------
 
     fn journal_filter_selected(&self, app: &AppWindow, index: i32) {
@@ -1102,18 +1073,6 @@ impl Controller {
                 return;
             };
             match action {
-                ConfirmAction::AllowProgramFiles => {
-                    if let Some(path) = state.selected.clone() {
-                        if let Some(settings) = state.config.folder_mut(&path) {
-                            settings.allow_program_files = true;
-                        }
-                        invalidate_plan(&mut state, "sort_settings_changed");
-                        if persist(&mut state) {
-                            state.settings_saved_note = true;
-                        }
-                    }
-                    false
-                }
                 ConfirmAction::RemoveFolder { path } => {
                     state.settings_dirty = false;
                     state.settings_dirty_since = None;
@@ -1912,14 +1871,14 @@ fn refresh_all(app: &AppWindow, state: &AppState) {
             .cloned()
             .unwrap_or_else(|| FolderSettings::new(path));
         selected_policy = settings.conflict_policy;
-        match state.guard.check(path, settings.allow_program_files) {
+        match state.guard.check(path) {
             Err(block) => (
                 format!(
                     "{}{}",
                     s.get("sort_status_blocked"),
                     block_reason_label(&s, block.reason())
                 ),
-                2,
+                3,
             ),
             Ok(()) if !path.is_dir() => (s.text("sort_status_missing"), 2),
             Ok(()) if busy => (s.text("sort_status_busy"), 1),
@@ -2052,25 +2011,12 @@ fn refresh_all(app: &AppWindow, state: &AppState) {
             .unwrap_or_else(|| FolderSettings::new(path));
         app.set_settings_path_text(SharedString::from(path.to_string_lossy().into_owned()));
         let exists = path.is_dir();
-        let allow_pf = settings.allow_program_files;
-        let pf_overridable =
-            matches!(state.guard.check(path, false), Err(block) if block.overridable);
-        app.set_settings_pf_overridable(pf_overridable);
-        app.set_settings_allow_pf(allow_pf);
         app.set_settings_missing(!exists);
-        let (guard_text, guard_kind) = if !exists && state.guard.check(path, allow_pf).is_ok() {
+        let (guard_text, guard_kind) = if !exists && state.guard.check(path).is_ok() {
             (s.text("sort_status_missing"), 2)
         } else {
-            match state.guard.check(path, allow_pf) {
+            match state.guard.check(path) {
                 Ok(()) => (s.text("settings_guard_allowed"), 1),
-                Err(block) if block.overridable && !allow_pf => (
-                    format!(
-                        "{}{}",
-                        s.get("settings_guard_blocked"),
-                        block_reason_label(&s, block.reason())
-                    ),
-                    2,
-                ),
                 Err(block) => (
                     format!(
                         "{}{}",
@@ -2113,8 +2059,6 @@ fn refresh_all(app: &AppWindow, state: &AppState) {
         app.set_settings_status_kind(status_kind);
     } else {
         app.set_settings_path_text(SharedString::default());
-        app.set_settings_pf_overridable(false);
-        app.set_settings_allow_pf(false);
         app.set_settings_missing(false);
         app.set_settings_guard_text(SharedString::default());
         app.set_settings_guard_kind(0);
@@ -2220,6 +2164,14 @@ fn refresh_all(app: &AppWindow, state: &AppState) {
         app.set_journal_item_rows(ModelRc::new(VecModel::from(Vec::<JournalItemRow>::new())));
         app.set_journal_items_note(SharedString::default());
     }
+    let journal_notice = legacy_program_files_notice(
+        state.language,
+        &state.operations,
+        &state.missing_program_files_paths,
+    )
+    .map(|(text, _)| text)
+    .unwrap_or_default();
+    app.set_journal_notice_text(SharedString::from(journal_notice));
     let journal_result = state
         .journal_result
         .clone()

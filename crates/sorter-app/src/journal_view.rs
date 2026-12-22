@@ -1,7 +1,9 @@
 //! Pure formatting helpers for the Journal tab (testable without a GUI).
 
+use std::path::PathBuf;
+
 use sorter_core::journal::{ItemState, OperationKind, OperationRecord, OperationStatus};
-use sorter_core::undo::UndoBlockReason;
+use sorter_core::undo::{program_files_operations, UndoBlockReason};
 
 use crate::i18n::{Language, Strings};
 
@@ -204,6 +206,48 @@ pub fn undo_block_label(s: &Strings, reason: UndoBlockReason) -> String {
     })
 }
 
+/// Warning about files that may have been moved out of Program Files.
+///
+/// Combines two signals: restorable legacy sort operations inside Program Files
+/// (from older Sorter versions) and missing Program Files directories that are
+/// still referenced by `PATH`. Returns `(text, banner_kind)`: kind 3 when there
+/// are legacy operations to undo, kind 2 when only PATH entries are missing.
+pub fn legacy_program_files_notice(
+    language: Language,
+    operations: &[OperationRecord],
+    missing_paths: &[PathBuf],
+) -> Option<(String, i32)> {
+    let s = Strings::load(language);
+    let mut parts: Vec<String> = Vec::new();
+    let legacy = program_files_operations(operations);
+    if !legacy.is_empty() {
+        parts.push(s.format(
+            "legacy_program_files_ops",
+            &[("n", &legacy.len().to_string())],
+        ));
+    }
+    if !missing_paths.is_empty() {
+        const MAX_SHOWN: usize = 3;
+        let mut listed: Vec<String> = missing_paths
+            .iter()
+            .take(MAX_SHOWN)
+            .map(|path| path.display().to_string())
+            .collect();
+        if missing_paths.len() > MAX_SHOWN {
+            listed.push("…".to_owned());
+        }
+        parts.push(s.format(
+            "legacy_program_files_path",
+            &[("paths", &listed.join("; "))],
+        ));
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let kind = if legacy.is_empty() { 2 } else { 3 };
+    Some((parts.join(" "), kind))
+}
+
 /// Localized summary of a finished undo operation: `(text, banner_kind)`.
 pub fn format_undo_result(language: Language, undo_op: &OperationRecord) -> (String, i32) {
     let s = Strings::load(language);
@@ -388,6 +432,41 @@ mod tests {
         assert_eq!(reason_label(&s, "already_sorted"), "уже отсортировано");
         assert!(reason_label(&s, "backup_restore_failed: disk full").contains("disk full"));
         assert_eq!(reason_label(&s, "custom os error"), "custom os error");
+    }
+
+    #[test]
+    fn missing_path_notice_is_formatted_and_truncated() {
+        let paths: Vec<PathBuf> = (1..=5)
+            .map(|n| PathBuf::from(format!(r"C:\Program Files\Missing{n}")))
+            .collect();
+        let (text, kind) = legacy_program_files_notice(Language::Ru, &[], &paths).expect("notice");
+        assert_eq!(kind, 2);
+        assert!(text.contains("PATH"));
+        assert!(text.contains(r"C:\Program Files\Missing1"));
+        assert!(text.contains('…'));
+        assert!(!text.contains("Missing4"));
+        assert!(legacy_program_files_notice(Language::En, &[], &[]).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn restorable_program_files_operations_raise_error_notice() {
+        let mut moved = item(1, ItemState::Moved, None);
+        moved.source = PathBuf::from(r"C:\Program Files\Vendor\app.exe");
+        moved.target = PathBuf::from(r"C:\Program Files\Vendor\2026\01\01\Programs\app.exe");
+        let mut operation = op(OperationKind::Sort, OperationStatus::Completed, vec![moved]);
+        operation.parent = PathBuf::from(r"C:\Program Files\Vendor");
+        let (text, kind) = legacy_program_files_notice(Language::En, &[operation.clone()], &[])
+            .expect("legacy notice");
+        assert_eq!(kind, 3);
+        assert!(text.contains("Found previous Sorter operations in Program Files: 1"));
+        assert!(text.contains("Journal"));
+
+        // A fully restored operation no longer needs attention.
+        let mut undone = operation.clone();
+        undone.status = OperationStatus::Undone;
+        undone.items[0].state = ItemState::Undone;
+        assert!(legacy_program_files_notice(Language::En, &[undone], &[]).is_none());
     }
 
     #[test]

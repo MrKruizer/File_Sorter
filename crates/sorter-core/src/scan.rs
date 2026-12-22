@@ -175,13 +175,30 @@ fn matches_any(patterns: &[String], name: &str, case_insensitive: bool) -> bool 
         .any(|pattern| glob_match(pattern, name, case_insensitive))
 }
 
-fn filter_skip(name: &str, settings: &FolderSettings, case_insensitive: bool) -> bool {
-    if !settings.include_globs.is_empty()
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FilterDecision {
+    /// No filter affects this entry.
+    Keep,
+    /// `include_globs` is set and the entry does not match it.
+    ToOther,
+    /// `exclude_globs` matched; the entry must stay in place.
+    Excluded,
+}
+
+fn filter_decision(
+    name: &str,
+    settings: &FolderSettings,
+    case_insensitive: bool,
+) -> FilterDecision {
+    if matches_any(&settings.exclude_globs, name, case_insensitive) {
+        FilterDecision::Excluded
+    } else if !settings.include_globs.is_empty()
         && !matches_any(&settings.include_globs, name, case_insensitive)
     {
-        return true;
+        FilterDecision::ToOther
+    } else {
+        FilterDecision::Keep
     }
-    matches_any(&settings.exclude_globs, name, case_insensitive)
 }
 
 fn hidden_reason(kind: HiddenKind) -> SkipReason {
@@ -194,9 +211,11 @@ fn hidden_reason(kind: HiddenKind) -> SkipReason {
 /// Scans the direct children of `parent`.
 ///
 /// Files are classified and dated; direct subfolders become `Folders` entries
-/// (moved as a whole). Hidden/system files, symlinks and filtered names are
-/// reported in `skipped`. Temporary files are attached to their permanent file
-/// or skipped when no permanent file exists.
+/// (moved as a whole). Hidden/system files and symlinks are reported in
+/// `skipped`. Files matching `exclude_globs` stay in place (`ExcludedByFilter`);
+/// files outside a non-empty `include_globs` are classified as `Other`
+/// (`Прочее`/`Other`) and moved normally. Temporary files are attached to their
+/// permanent file or skipped when no permanent file exists.
 pub fn scan_parent(
     parent: &Path,
     settings: &FolderSettings,
@@ -204,7 +223,7 @@ pub fn scan_parent(
 ) -> Result<ScanResult, CoreError> {
     let parent = normalize_path(parent);
     guard
-        .check(&parent, settings.allow_program_files)
+        .check(&parent)
         .map_err(|block| CoreError::BlockedPath {
             reason: block.reason().to_owned(),
             path: block.path,
@@ -284,7 +303,8 @@ pub fn scan_parent(
         let status = hidden_or_system(&entry.name, &entry.meta)
             .map(hidden_reason)
             .or_else(|| {
-                filter_skip(&entry.name, settings, case_insensitive)
+                (filter_decision(&entry.name, settings, case_insensitive)
+                    == FilterDecision::Excluded)
                     .then_some(SkipReason::ExcludedByFilter)
             });
         primary_status.insert(entry.name.clone(), status);
@@ -322,7 +342,9 @@ pub fn scan_parent(
                 });
                 continue;
             }
-            if filter_skip(&entry.name, settings, case_insensitive) {
+            // Folders are structural: when a filter rejects a folder it stays in
+            // place instead of being mixed into the "Other" file-type folder.
+            if filter_decision(&entry.name, settings, case_insensitive) != FilterDecision::Keep {
                 skipped.push(SkippedEntry {
                     path: entry.path.clone(),
                     name: entry.name.clone(),
@@ -358,7 +380,8 @@ pub fn scan_parent(
             });
             continue;
         }
-        if filter_skip(&entry.name, settings, case_insensitive) {
+        let filter = filter_decision(&entry.name, settings, case_insensitive);
+        if filter == FilterDecision::Excluded {
             skipped.push(SkippedEntry {
                 path: entry.path.clone(),
                 name: entry.name.clone(),
@@ -369,7 +392,11 @@ pub fn scan_parent(
         }
 
         let resolved = resolve_file_date(&entry.path, &entry.meta, settings.date_source);
-        let file_type = classify_name(&entry.name, &settings.type_overrides);
+        let file_type = if filter == FilterDecision::ToOther {
+            FileType::Other
+        } else {
+            classify_name(&entry.name, &settings.type_overrides)
+        };
         entries.push(ScannedEntry {
             path: entry.path.clone(),
             name: entry.name.clone(),
@@ -649,20 +676,65 @@ mod tests {
         settings.include_globs = vec!["*.pdf".to_owned(), "*.txt".to_owned(), "docs".to_owned()];
         settings.exclude_globs = vec!["secret*".to_owned()];
         let result = scan_parent(&parent, &settings, &guard).expect("scan");
-        assert!(find(&result, "a.pdf").is_some());
-        assert!(find(&result, "b.txt").is_some());
-        assert!(find(&result, "docs").is_some());
         assert_eq!(
-            skipped_reason(&result, "c.jpg"),
-            Some(SkipReason::ExcludedByFilter)
+            find(&result, "a.pdf").expect("a.pdf").file_type,
+            FileType::Pdf
         );
+        assert_eq!(
+            find(&result, "b.txt").expect("b.txt").file_type,
+            FileType::Documents
+        );
+        assert!(find(&result, "docs").is_some());
+        // Not matching include_globs -> "Other" instead of being skipped.
+        assert_eq!(
+            find(&result, "c.jpg").expect("c.jpg -> Other").file_type,
+            FileType::Other
+        );
+        // Exclude has priority over include: the file stays in place.
         assert_eq!(
             skipped_reason(&result, "secret.txt"),
             Some(SkipReason::ExcludedByFilter)
         );
+        // Folders are not mixed into the "Other" file-type folder.
+        assert!(find(&result, "other").is_none());
         assert_eq!(
             skipped_reason(&result, "other"),
             Some(SkipReason::ExcludedByFilter)
+        );
+    }
+
+    #[test]
+    fn filter_leftovers_go_to_other_and_temp_files_follow_their_primary() {
+        let (_base, parent, guard) = setup();
+        for name in [
+            "report.pdf",
+            "data.bin",
+            "data.bin.part",
+            "skip.pdf",
+            "skip.pdf.part",
+        ] {
+            write_file(&parent.join(name), b"x");
+        }
+        let mut settings = FolderSettings::new(&parent);
+        settings.include_globs = vec!["*.pdf".to_owned()];
+        settings.exclude_globs = vec!["skip*".to_owned()];
+        let result = scan_parent(&parent, &settings, &guard).expect("scan");
+
+        assert_eq!(
+            find(&result, "report.pdf").expect("report.pdf").file_type,
+            FileType::Pdf
+        );
+        let data = find(&result, "data.bin").expect("data.bin");
+        assert_eq!(data.file_type, FileType::Other);
+        assert_eq!(data.attachments.len(), 1);
+        assert_eq!(data.attachments[0].name, "data.bin.part");
+        assert_eq!(
+            skipped_reason(&result, "skip.pdf"),
+            Some(SkipReason::ExcludedByFilter)
+        );
+        assert_eq!(
+            skipped_reason(&result, "skip.pdf.part"),
+            Some(SkipReason::PrimarySkipped)
         );
     }
 
