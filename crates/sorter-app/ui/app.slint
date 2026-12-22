@@ -1,0 +1,757 @@
+import { ScrollView } from "std-widgets.slint";
+
+struct PlanRow {
+    source: string,
+    target: string,
+    kind: string,
+    date: string,
+    size: string,
+    status: string,
+    tone: int,
+}
+
+component TabButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> selected;
+    callback clicked();
+
+    height: 34px;
+    width: 132px;
+    border-radius: 6px;
+    background: root.selected ? #2563EB : transparent;
+
+    Text {
+        text: root.label;
+        color: root.selected ? #FFFFFF : #5D6675;
+        font-size: 14px;
+        font-weight: root.selected ? 600 : 400;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+component SmallButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: true;
+    in property <bool> primary: false;
+    callback clicked();
+
+    height: 32px;
+    width: 96px;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: root.primary ? #2563EB : #D8DCE3;
+    background: !root.active ? #F3F4F6 : (root.primary ? #2563EB : #FFFFFF);
+
+    Text {
+        text: root.label;
+        color: !root.active ? #9AA3B2 : (root.primary ? #FFFFFF : #1B1F27);
+        font-size: 13px;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    TouchArea {
+        enabled: root.active;
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+export component AppWindow inherits Window {
+    title: root.t-app-title;
+    width: 1200px;
+    height: 760px;
+
+    in-out property <int> active-tab: 0;
+
+    // i18n
+    in property <[string]> tab-titles;
+    in property <[string]> tab-headings;
+    in property <[string]> tab-hints;
+    in property <string> t-app-title;
+    in property <string> t-language;
+    in property <string> t-only-move;
+    in property <string> t-status;
+    in property <string> t-stub-note;
+    in property <string> t-version;
+    in property <string> t-sort-folder;
+    in property <string> t-sort-add;
+    in property <string> t-sort-placeholder;
+    in property <string> t-sort-analyze;
+    in property <string> t-sort-cancel;
+    in property <string> t-sort-policy;
+    in property <string> t-sort-summary;
+    in property <string> t-sort-col-source;
+    in property <string> t-sort-col-target;
+    in property <string> t-sort-col-kind;
+    in property <string> t-sort-col-date;
+    in property <string> t-sort-col-size;
+    in property <string> t-sort-col-status;
+    in property <string> t-sort-empty-folders;
+    in property <string> t-sort-empty-plan;
+    in property <string> t-sort-conflict;
+    in property <string> t-sort-conflict-message;
+    in property <string> t-sort-rename;
+    in property <string> t-sort-skip;
+    in property <string> t-sort-overwrite;
+    in property <string> t-sort-apply-all;
+
+    // Sort state (set by Rust controller)
+    in property <[string]> folder-items;
+    in-out property <int> selected-folder-index: 0;
+    in property <string> selected-folder-text;
+    in-out property <bool> folders-open: false;
+    in-out property <string> new-folder-path: "";
+    in-out property <int> policy-index: 0;
+    in property <[string]> policy-items;
+    in property <bool> has-selection;
+    in property <bool> busy;
+    in property <bool> can-analyze;
+    in property <bool> can-execute;
+    in property <bool> can-cancel;
+    in property <bool> folders-enabled: true;
+    in property <string> analyze-label;
+    in property <string> execute-label;
+    in property <string> folder-status;
+    in property <int> folder-status-kind;
+    in property <[PlanRow]> plan-rows;
+    in property <string> plan-note;
+    in property <string> summary-to-move-text;
+    in property <string> summary-skipped-text;
+    in property <string> summary-conflicts-text;
+    in property <string> summary-pending-text;
+    in property <string> summary-bytes-text;
+    in property <float> progress;
+    in property <string> progress-text;
+    in property <string> result-text;
+    in property <int> result-kind;
+    in property <bool> has-pending-conflict;
+    in property <string> conflict-source;
+    in property <string> conflict-target;
+    in property <string> conflict-message;
+    in-out property <bool> apply-to-all: false;
+
+    callback tab-selected(int);
+    callback toggle-language();
+    callback folder-selected(int);
+    callback add-folder(string);
+    callback policy-selected(int);
+    callback analyze();
+    callback execute();
+    callback cancel();
+    callback resolve-conflict(int, bool);
+
+    VerticalLayout {
+        Rectangle {
+            height: 56px;
+            background: #FFFFFF;
+
+            HorizontalLayout {
+                padding-left: 20px;
+                padding-right: 16px;
+                spacing: 8px;
+                alignment: center;
+
+                Text {
+                    text: root.t-app-title;
+                    color: #1B1F27;
+                    font-size: 20px;
+                    font-weight: 700;
+                    width: 92px;
+                    vertical-alignment: center;
+                }
+
+                for title[i] in root.tab-titles : TabButton {
+                    label: title;
+                    selected: root.active-tab == i;
+                    clicked => {
+                        root.tab-selected(i);
+                    }
+                }
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                }
+
+                SmallButton {
+                    label: root.t-language;
+                    clicked => {
+                        root.toggle-language();
+                    }
+                }
+            }
+        }
+
+        Rectangle {
+            height: 1px;
+            background: #D8DCE3;
+        }
+
+        Rectangle {
+            vertical-stretch: 1;
+            background: #F7F8FA;
+
+            if root.active-tab == 0 : Rectangle {
+                width: parent.width;
+                height: parent.height;
+                background: #F7F8FA;
+
+                VerticalLayout {
+                    width: parent.width;
+                    height: parent.height;
+                    padding: 16px;
+                    spacing: 10px;
+
+                    // Toolbar
+                    HorizontalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 8px;
+
+                        Text {
+                            text: root.t-sort-folder;
+                            color: #5D6675;
+                            font-size: 13px;
+                            width: 48px;
+                        }
+
+                        // Saved-folder selector (custom, light theme)
+                        Rectangle {
+                            width: 250px;
+                            height: 32px;
+                            border-radius: 6px;
+                            border-width: 1px;
+                            border-color: #D8DCE3;
+                            background: root.folders-enabled ? #FFFFFF : #F3F4F6;
+
+                            Text {
+                                x: 10px;
+                                y: 0;
+                                width: parent.width - 34px;
+                                height: parent.height;
+                                text: root.selected-folder-text == "" ? "—" : root.selected-folder-text;
+                                color: root.folders-enabled ? #1B1F27 : #9AA3B2;
+                                font-size: 13px;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+
+                            Text {
+                                x: parent.width - 24px;
+                                y: 0;
+                                width: 18px;
+                                height: parent.height;
+                                text: "v";
+                                color: #5D6675;
+                                font-size: 13px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+
+                            TouchArea {
+                                enabled: root.folders-enabled;
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    root.folders-open = !root.folders-open;
+                                }
+                            }
+                        }
+
+                        // Folder path input (custom, light theme)
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            height: 32px;
+                            border-radius: 6px;
+                            border-width: 1px;
+                            border-color: #D8DCE3;
+                            background: root.folders-enabled ? #FFFFFF : #F3F4F6;
+
+                            if root.new-folder-path == "" : Text {
+                                x: 10px;
+                                y: 0;
+                                width: parent.width - 20px;
+                                height: parent.height;
+                                text: root.t-sort-placeholder;
+                                color: #9AA3B2;
+                                font-size: 13px;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+
+                            TextInput {
+                                x: 8px;
+                                y: 4px;
+                                width: parent.width - 16px;
+                                height: parent.height - 8px;
+                                text <=> root.new-folder-path;
+                                color: #1B1F27;
+                                font-size: 13px;
+                                vertical-alignment: center;
+                                enabled: root.folders-enabled;
+                            }
+                        }
+
+                        SmallButton {
+                            label: root.t-sort-add;
+                            width: 92px;
+                            active: root.folders-enabled;
+                            clicked => {
+                                root.add-folder(root.new-folder-path);
+                            }
+                        }
+
+                        SmallButton {
+                            label: root.analyze-label;
+                            width: 132px;
+                            primary: root.can-analyze;
+                            active: root.can-analyze;
+                            clicked => {
+                                root.analyze();
+                            }
+                        }
+
+                        SmallButton {
+                            label: root.t-sort-cancel;
+                            width: 84px;
+                            active: root.can-cancel;
+                            clicked => {
+                                root.cancel();
+                            }
+                        }
+                    }
+
+                    // Saved folder list (custom dropdown)
+                    if root.folders-open && root.folders-enabled && root.folder-items.length > 0 : Rectangle {
+                        horizontal-stretch: 1;
+                        height: min(160px, 12px + root.folder-items.length * 30px);
+                        background: #FFFFFF;
+                        border-radius: 6px;
+                        border-width: 1px;
+                        border-color: #D8DCE3;
+
+                        ScrollView {
+                            width: 100%;
+                            height: 100%;
+
+                            VerticalLayout {
+                                width: 100%;
+                                padding: 4px;
+                                spacing: 2px;
+                                alignment: start;
+
+                                for folder[i] in root.folder-items : Rectangle {
+                                    height: 28px;
+                                    border-radius: 4px;
+                                    background: root.selected-folder-index == i ? #EFF6FF : transparent;
+
+                                    Text {
+                                        x: 8px;
+                                        y: 0;
+                                        width: parent.width - 16px;
+                                        height: parent.height;
+                                        text: folder;
+                                        color: #1B1F27;
+                                        font-size: 13px;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+
+                                    TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => {
+                                            root.folder-selected(i);
+                                            root.folders-open = false;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Folder status + conflict policy buttons
+                    HorizontalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 6px;
+                        alignment: center;
+
+                        Text {
+                            text: root.folder-status;
+                            color: root.folder-status-kind == 2 ? #B45309 : (root.folder-status-kind == 3 ? #B91C1C : #15803D);
+                            font-size: 13px;
+                            horizontal-stretch: 1;
+                            overflow: elide;
+                        }
+
+                        Text {
+                            text: root.t-sort-policy;
+                            color: #5D6675;
+                            font-size: 13px;
+                        }
+
+                        for p[idx] in root.policy-items : SmallButton {
+                            label: p;
+                            width: 104px;
+                            active: root.folders-enabled && root.has-selection;
+                            primary: root.policy-index == idx;
+                            clicked => {
+                                root.policy-index = idx;
+                                root.policy-selected(idx);
+                            }
+                        }
+                    }
+
+                    // Result banner
+                    if root.result-text != "" : Text {
+                        text: root.result-text;
+                        color: root.result-kind == 3 ? #B91C1C : (root.result-kind == 2 ? #B45309 : #15803D);
+                        font-size: 13px;
+                        font-weight: 600;
+                        wrap: word-wrap;
+                    }
+
+                    // Progress
+                    if root.busy : Rectangle {
+                        height: 6px;
+                        border-radius: 3px;
+                        background: #E5E7EB;
+
+                        Rectangle {
+                            width: parent.width * root.progress;
+                            border-radius: 3px;
+                            background: #2563EB;
+                        }
+                    }
+                    if root.progress-text != "" : Text {
+                        text: root.progress-text;
+                        color: #5D6675;
+                        font-size: 12px;
+                        overflow: elide;
+                    }
+
+                    // Pending conflict panel
+                    if root.has-pending-conflict : Rectangle {
+                        horizontal-stretch: 1;
+                        height: 112px;
+                        background: #FFF7ED;
+                        border-radius: 6px;
+                        border-width: 1px;
+                        border-color: #F59E0B;
+
+                        VerticalLayout {
+                            padding: 8px;
+                            spacing: 4px;
+                            alignment: start;
+
+                            Text {
+                                text: root.t-sort-conflict + " · " + root.t-sort-conflict-message;
+                                color: #B45309;
+                                font-size: 13px;
+                                font-weight: 600;
+                            }
+
+                            Text {
+                                text: root.conflict-source + " → " + root.conflict-target;
+                                color: #1B1F27;
+                                font-size: 13px;
+                                overflow: elide;
+                            }
+
+                            HorizontalLayout {
+                                spacing: 8px;
+                                alignment: center;
+
+                                SmallButton {
+                                    label: root.t-sort-rename;
+                                    width: 124px;
+                                    clicked => {
+                                        root.resolve-conflict(0, root.apply-to-all);
+                                    }
+                                }
+
+                                SmallButton {
+                                    label: root.t-sort-skip;
+                                    width: 104px;
+                                    clicked => {
+                                        root.resolve-conflict(1, root.apply-to-all);
+                                    }
+                                }
+
+                                SmallButton {
+                                    label: root.t-sort-overwrite;
+                                    width: 124px;
+                                    clicked => {
+                                        root.resolve-conflict(2, root.apply-to-all);
+                                    }
+                                }
+
+                                SmallButton {
+                                    label: root.t-sort-apply-all;
+                                    width: 150px;
+                                    primary: root.apply-to-all;
+                                    clicked => {
+                                        root.apply-to-all = !root.apply-to-all;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Plan + summary
+                    HorizontalLayout {
+                        horizontal-stretch: 1;
+                        vertical-stretch: 1;
+                        spacing: 12px;
+
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            vertical-stretch: 1;
+                            background: #FFFFFF;
+                            border-radius: 6px;
+                            border-width: 1px;
+                            border-color: #D8DCE3;
+
+                            if root.plan-rows.length == 0 : Text {
+                                text: root.has-selection ? root.t-sort-empty-plan : root.t-sort-empty-folders;
+                                color: #5D6675;
+                                font-size: 14px;
+                                wrap: word-wrap;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                                width: parent.width;
+                                height: parent.height;
+                            }
+
+                            if root.plan-rows.length > 0 : ScrollView {
+                                width: 100%;
+                                height: 100%;
+
+                                VerticalLayout {
+                                    width: 760px;
+                                    spacing: 0;
+                                    alignment: start;
+
+                                    Rectangle {
+                                        height: 30px;
+                                        background: #EEF1F5;
+
+                                        HorizontalLayout {
+                                            padding-left: 8px;
+                                            padding-right: 8px;
+                                            spacing: 6px;
+                                            alignment: center;
+
+                                            Text { text: root.t-sort-col-source; width: 150px; color: #5D6675; font-size: 12px; font-weight: 600; overflow: elide; }
+                                            Text { text: root.t-sort-col-target; width: 210px; color: #5D6675; font-size: 12px; font-weight: 600; overflow: elide; }
+                                            Text { text: root.t-sort-col-kind; width: 88px; color: #5D6675; font-size: 12px; font-weight: 600; overflow: elide; }
+                                            Text { text: root.t-sort-col-date; width: 76px; color: #5D6675; font-size: 12px; font-weight: 600; overflow: elide; }
+                                            Text { text: root.t-sort-col-size; width: 64px; color: #5D6675; font-size: 12px; font-weight: 600; overflow: elide; }
+                                            Text { text: root.t-sort-col-status; width: 110px; color: #5D6675; font-size: 12px; font-weight: 600; overflow: elide; }
+                                        }
+                                    }
+
+                                    for row[idx] in root.plan-rows : Rectangle {
+                                        height: 28px;
+                                        background: row.tone == 2 ? #FFF7ED : (row.tone == 3 ? #FEF2F2 : (Math.mod(idx, 2) == 0 ? #FFFFFF : #FAFBFC));
+
+                                        HorizontalLayout {
+                                            padding-left: 8px;
+                                            padding-right: 8px;
+                                            spacing: 6px;
+                                            alignment: center;
+
+                                            Text { text: row.source; width: 150px; color: #1B1F27; font-size: 12px; overflow: elide; }
+                                            Text { text: row.target; width: 210px; color: #5D6675; font-size: 12px; overflow: elide; }
+                                            Text { text: row.kind; width: 88px; color: #5D6675; font-size: 12px; overflow: elide; }
+                                            Text { text: row.date; width: 76px; color: #5D6675; font-size: 12px; overflow: elide; }
+                                            Text { text: row.size; width: 64px; color: #5D6675; font-size: 12px; overflow: elide; }
+                                            Text {
+                                                text: row.status;
+                                                width: 110px;
+                                                color: row.tone == 2 ? #B45309 : (row.tone == 3 ? #B91C1C : (row.tone == 1 ? #9AA3B2 : #15803D));
+                                                font-size: 12px;
+                                                overflow: elide;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            width: 270px;
+                            vertical-stretch: 1;
+                            background: #FFFFFF;
+                            border-radius: 6px;
+                            border-width: 1px;
+                            border-color: #D8DCE3;
+
+                            VerticalLayout {
+                                padding: 12px;
+                                spacing: 8px;
+                                alignment: start;
+
+                                Text {
+                                    text: root.t-sort-summary;
+                                    color: #1B1F27;
+                                    font-size: 16px;
+                                    font-weight: 600;
+                                }
+
+                                Text { text: root.summary-to-move-text; color: #15803D; font-size: 13px; font-weight: 600; }
+                                Text { text: root.summary-skipped-text; color: #5D6675; font-size: 13px; }
+                                Text { text: root.summary-conflicts-text; color: #1B1F27; font-size: 13px; }
+                                Text { text: root.summary-pending-text; color: root.has-pending-conflict ? #B45309 : #5D6675; font-size: 13px; }
+                                Text { text: root.summary-bytes-text; color: #5D6675; font-size: 13px; }
+                                Text { text: root.plan-note; color: #9AA3B2; font-size: 12px; wrap: word-wrap; }
+
+                                Rectangle {
+                                    height: 1px;
+                                    background: #E5E7EB;
+                                }
+
+                                Text {
+                                    text: root.t-only-move;
+                                    color: #15803D;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                }
+
+                                Rectangle {
+                                    vertical-stretch: 1;
+                                }
+
+                                SmallButton {
+                                    label: root.execute-label;
+                                    width: 100%;
+                                    height: 38px;
+                                    primary: root.can-execute;
+                                    active: root.can-execute;
+                                    clicked => {
+                                        root.execute();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if root.active-tab != 0 : Rectangle {
+                width: 100%;
+                height: 100%;
+                background: #F7F8FA;
+
+                VerticalLayout {
+                    padding: 24px;
+                    spacing: 12px;
+                    alignment: start;
+
+                    Text {
+                        text: root.tab-headings[root.active-tab];
+                        color: #1B1F27;
+                        font-size: 22px;
+                        font-weight: 600;
+                    }
+
+                    Text {
+                        text: root.tab-hints[root.active-tab];
+                        color: #5D6675;
+                        font-size: 14px;
+                        wrap: word-wrap;
+                    }
+
+                    Text {
+                        text: root.t-only-move;
+                        color: #15803D;
+                        font-size: 13px;
+                    }
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        height: 96px;
+                        background: #FFFFFF;
+                        border-radius: 6px;
+                        border-width: 1px;
+                        border-color: #D8DCE3;
+
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 4px;
+                            alignment: center;
+
+                            Text {
+                                text: "2026/12/21/Фото/...";
+                                color: #1B1F27;
+                                font-size: 14px;
+                                font-family: "Consolas";
+                            }
+
+                            Text {
+                                text: "2026/12/21/Текстовые документы/...";
+                                color: #1B1F27;
+                                font-size: 14px;
+                                font-family: "Consolas";
+                            }
+
+                            Text {
+                                text: "2026/12/21/Папки/...";
+                                color: #1B1F27;
+                                font-size: 14px;
+                                font-family: "Consolas";
+                            }
+                        }
+                    }
+
+                    Text {
+                        text: root.t-stub-note;
+                        color: #9AA3B2;
+                        font-size: 12px;
+                    }
+                }
+            }
+        }
+
+        Rectangle {
+            height: 1px;
+            background: #D8DCE3;
+        }
+
+        Rectangle {
+            height: 30px;
+            background: #FFFFFF;
+
+            HorizontalLayout {
+                padding-left: 16px;
+                padding-right: 16px;
+                spacing: 8px;
+                alignment: center;
+
+                Text {
+                    text: root.t-status;
+                    color: #5D6675;
+                    font-size: 12px;
+                    horizontal-stretch: 1;
+                    vertical-alignment: center;
+                }
+
+                Text {
+                    text: root.t-version;
+                    color: #5D6675;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+}

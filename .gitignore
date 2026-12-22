@@ -1,0 +1,59 @@
+# Rust build output
+/target/
+**/target/
+*.pdb
+*.rlib
+*.rmeta
+**/*.rs.bk
+
+# Dependencies (incl. local MCP memory server)
+node_modules/
+npm-debug.log*
+
+# Machine-specific config (keep local; see docs/DEVELOPMENT.md)
+.cargo/config.toml
+
+# Local agent state / cache (human-readable docs/MEMORY.md is tracked)
+.opencode/memory/memory.jsonl
+.opencode/probe-ctx.json
+.opencode/cache/
+
+# Portable app data when running from the repo
+sorter-data/
+sorter.portable
+
+# Coverage / profiling
+/coverage/
+*.profraw
+*.profdata
+lcov.info
+
+# Build/release artifacts
+/dist/
+/release/
+*.exe
+*.msi
+*.msix
+*.appx
+*.zip
+*.7z
+*.tar.gz
+
+# Local backups and temporary files
+*.bak
+*.tmp
+*.orig
+*.rej
+*~
+*.log
+*.swp
+
+# IDE / OS junk
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db
+Desktop.ini
+ehthumbs.db
+$RECYCLE.BIN/

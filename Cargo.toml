@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+members = ["crates/sorter-core", "crates/sorter-app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = true

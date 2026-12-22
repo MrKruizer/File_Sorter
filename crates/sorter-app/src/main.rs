@@ -1,0 +1,16 @@
+#![deny(unsafe_code)]
+
+slint::include_modules!();
+
+mod controller;
+mod i18n;
+
+use controller::Controller;
+use std::rc::Rc;
+
+fn main() -> Result<(), slint::PlatformError> {
+    let app = AppWindow::new()?;
+    let controller = Rc::new(Controller::new());
+    controller.bind(&app);
+    app.run()
+}

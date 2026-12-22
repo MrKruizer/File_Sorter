@@ -1,0 +1,26 @@
+[package]
+name = "sorter-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version = "1.95"
+description = "Slint desktop application for Sorter"
+
+[[bin]]
+name = "sorter"
+path = "src/main.rs"
+
+[dependencies]
+sorter-core = { path = "../sorter-core" }
+slint = { version = "1.19.1", default-features = false, features = [
+    "std",
+    "backend-default",
+    "renderer-femtovg",
+    "renderer-software",
+    "accessibility",
+    "compat-1-2",
+] }
+serde_json = "1"
+
+[build-dependencies]
+slint-build = "1.19.1"
