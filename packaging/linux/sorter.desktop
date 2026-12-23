@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Sorter
+Name[ru]=Sorter
+Comment=Sort files by date into YYYY/MM/DD folders
+Comment[ru]=Сортировка файлов по датам в папки ГГГГ/ММ/ДД
+Exec=sorter
+Icon=sorter
+Terminal=false
+Categories=Utility;FileTools;
+StartupNotify=true

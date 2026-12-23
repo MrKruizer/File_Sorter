@@ -1,0 +1,13 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: Sorter
+Upstream-Contact: https://github.com/MrKruizer/File_Sorter
+Source: https://github.com/MrKruizer/File_Sorter
+
+Files: *
+Copyright: Sorter contributors
+License: GPL-3.0-only
+ On Debian systems, the complete text of the GNU General Public License
+ version 3 can be found in /usr/share/common-licenses/GPL-3.
+ The full license text is also included in /usr/share/doc/sorter/LICENSE.
+ Third-party components are listed with their license texts in
+ /usr/share/doc/sorter/THIRD_PARTY_NOTICES.md.

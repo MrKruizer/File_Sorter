@@ -6,6 +6,7 @@
 
 - Rust 1.100.1 (stable), edition 2021; `sorter-app` требует Rust 1.95+ из-за Slint 1.19.1, `sorter-core` — MSRV 1.77.
 - Slint 1.19.1 (`backend-default`, `renderer-femtovg` + `renderer-software`, `accessibility`, `compat-1-2`), `serde_json`.
+- Упаковка (T-017): Rust `build.rs` + `rc.exe` Windows SDK для иконки/VERSIONINFO, Inno Setup 6.7.4 (инструмент сборки, не входит в дистрибутив), Python stdlib для `THIRD_PARTY_NOTICES.md`; Win7 legacy — отдельный staging с Rust 1.77.2 + Slint 1.9.2.
 - Лицензия: GPL-3.0-only.
 
 ## Структура
@@ -42,12 +43,13 @@ crates/
     search_bench.rs         # синтетический бенчмарк поиска на 10 000 файлов (target/test-tmp, самоочистка)
   sorter-app/               # Slint-приложение
     ui/app.slint            # окно, 5 вкладок: «Сортировка», «Обзор», «Поиск», «Настройки», «Журнал»; диалог подтверждения
-    src/main.rs             # точка входа: --portable, headless --autosort/--headless, запуск Slint
+    build.rs                # компиляция Slint UI + PE-ресурсы (иконка/VERSIONINFO через rc.exe)
+    src/main.rs             # точка входа: --portable, headless --autosort/--headless, запуск Slint; release-GUI без консоли
     src/controller.rs       # AppState, потоки, Timer, команды UI (сортировка, обзор, поиск/индексация, дубликаты, фильтры, PATH-предупреждение, выбор папки, синхронизация автозапуска, логирование), диалоги подтверждения (undo/remove/overwrite)
     src/safety_view.rs      # предупреждение о папке вне USERPROFILE/HOME (+ тесты)
     src/autostart.rs        # OS-интеграция автозапуска: HKCU Run + schtasks (Windows), systemd user (Linux), манифест autostart.json (T-016)
     src/headless.rs         # CLI --autosort/--trigger/--schedule/--portable и запуск headless-прохода без окна
-    src/folder_picker.rs    # нативный выбор папки: SHBrowseForFolderW (Windows) / zenity,kdialog (Linux)
+    src/folder_picker.rs    # нативный выбор папки: SHBrowseForFolderW + CoTaskMemFree из ole32 (Windows, Win7-совместимо) / zenity,kdialog (Linux)
     src/overview_view.rs    # форматирование даты изменения, подписи/ширины чипов, метки дерева, детектор двойного клика (+ тесты)
     src/ocr_view.rs         # статусы OCR (Tesseract/языки/причины недоступности), готовность OCR (+ тесты)
     src/search_view.rs      # разбор фильтров поиска, подсветка совпадений сегментами, статусы индекса и итоги обновления, типы (+ тесты)
@@ -59,7 +61,17 @@ crates/
     i18n/ru.json, en.json
 docs/                       # требования, дизайн, статус, roadmap, разработка
 docs/assets/                # скриншоты для README
+assets/icon.png, icon.ico   # иконка окна/PE/установщика/Linux (scripts/gen_icon.py)
+THIRD_PARTY_NOTICES.md      # сгенерированные уведомления и тексты лицензий (в дистрибутивах)
+packaging/windows/          # installer.iss (Inno Setup), README.txt для дистрибутива
+packaging/linux/            # sorter.desktop, README.txt, copyright.in
+packaging/win7/             # Cargo.lock и README для legacy-сборки Rust 1.77.2 + Slint 1.9.2
 scripts/msvc-link.cmd       # локальный MSVC-wrapper (см. DEVELOPMENT.md)
+scripts/gen_icon.py         # генерация assets/icon.{png,ico} (Pillow)
+scripts/gen_third_party_notices.py # THIRD_PARTY_NOTICES.md из Cargo.lock (stdlib Python)
+scripts/package-windows.ps1 # Windows portable zip + Inno Setup установщик + SHA256SUMS.txt
+scripts/build-win7.ps1      # Win7 legacy staging/build/package (Rust 1.77.2 + Slint 1.9.2)
+scripts/package-linux.sh    # Linux tar.gz + .deb (проверка в T-031)
 ```
 
 ## Поток данных
@@ -112,6 +124,7 @@ UI (Slint callbacks)
 - «Обзор» — только чтение: не изменяет, не перемещает и не удаляет файлы; сканирует только датированные подпапки родительской папки, симлинки пропускает.
 - Индекс поиска только читает пользовательские файлы, хранится в каталоге данных приложения (`indexes/`), не индексирует сам каталог данных Sorter, не пишет текст файлов/запросы в логи и удаляется при удалении папки из списка. OCR использует только локальный Tesseract (если установлен), без сети; распознанный текст хранится в `files_fts.ocr_text`. Поиск дубликатов только читает файлы (пропуская каталог данных Sorter), ничего не удаляет и не перемещает; экспорт создаёт новый файл отчёта в выбранной пользователем папке и не перезаписывает существующие.
 - Автозапуск (T-016) по умолчанию выключен; headless-проход использует те же `PathGuard`, план и журнал, `ask→skip`, PATH-защищённые элементы остаются на месте, `logs/autosort.log` не содержит имён файлов/содержимого. OS-интеграция не требует администратора и не трогает чужие задачи.
+- Упаковка (T-017): portable-пакет содержит маркер `sorter.portable` (данные в `<exe_dir>/sorter-data/`), установленная версия — нет (данные в `%APPDATA%\Sorter\data` / `~/.local/share/sorter/`). Установщик не меняет `PATH`/переменные среды/автозапуск, не удаляет пользовательские данные при деинсталляции; деинсталлятор удаляет только установленные файлы и ярлыки. Версия и иконка едины для окна, PE, установщика, Linux; `THIRD_PARTY_NOTICES.md` и `LICENSE` входят в каждый дистрибутив. Сборки не подписаны Authenticode. Релизные exe собираются со статическим CRT (`+crt-static`); legacy-Win7 exe не импортирует `combase.dll`/`VCRUNTIME140.dll`/UCRT.
 - Тесты файловых операций — только во временных каталогах.
 
 ## Сборка и тесты

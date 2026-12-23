@@ -6,13 +6,14 @@
 
 - **Ядро (T-005…T-008, T-010, T-011, T-014, T-015, T-016, T-020…T-024, T-027):** конфиг/хранилище (версия 2: группы фильтров + миграция v1), классификатор (16 файловых типов + папки, 479 расширений, 16 групп фильтров), даты (modified/created/accessed/EXIF), path guard (Program Files и Program Files (x86) запрещены всегда; аудит любых отсутствующих каталогов `PATH`; `path_protected_children` для плана), временные пары, сканер (ручные шаблоны + группы типов через OR с дедупликацией; файлы вне включения → «Прочее», исключения остаются на месте), планировщик и все политики конфликтов, защита путей из `PATH` в плане (`path_protected`, `resolve_path_warning`), безопасный исполнитель, журнал write-ahead, откат и поиск старых операций в Program Files, обзор датированной структуры (`overview`: `scan_overview`, `load_day`, дерево год → месяц → день, элементы дня, RU/EN имена папок типов), поиск и индекс (`search`: SQLite FTS5 в каталоге данных, инкрементальная индексация, извлечение текста из TXT/кода/CSV/PDF/DOCX/XLSX/PPTX, автоопределение UTF-8/UTF-16/CP1251, поиск по имени/содержимому, regex, регистр, И/ИЛИ, фильтры, OCR T-014, дубликаты по размеру и SHA-256 T-015, бенчмарк 10k), headless-автосортировка (`autosort`: `daily@HH:MM`, выбор папок по триггеру, `ask→skip`, PATH-защита, журнал и `logs/autosort.log`, T-016), логирование (`logging`: `LogLevel`, `logs/sorter.log`, ротация 1 МиБ, без содержимого/запросов, T-027).
 - **UI (T-004, T-009, T-010, T-012, T-013, T-014, T-015, T-016, T-020…T-025, T-027):** окно Slint; «Сортировка» работает end-to-end (добавление папки вручную или кнопкой «Обзор…» через нативный диалог, анализ, предупреждение PATH с выбором «Игнорировать эти папки»/«Сортировать всё равно», конфликты `ask`, выполнение, прогресс/отмена, результат, RU/EN); «Обзор» — дерево год → месяц → день с количеством/объёмом, хлебные крошки с быстрым переходом, чипы типов, таблица дня (300 строк + «Показать ещё»), «Открыть»/двойной клик, «Показать в папке», «Копировать путь», «Открыть в проводнике», фоновое обновление, пустые состояния/ошибки; «Поиск» — выбор папки, обновление индекса и поиск в фоне с прогрессом/отменой, режимы имя/содержимое/оба, И/ИЛИ, regex, регистр, фильтры типа/расширения/даты/размера, подсветка совпадений сегментами, выбор строки, «Открыть»/двойной клик, «Показать в папке», «Копировать путь», «Показать ещё» (300 строк + дозапрос +500), статус/ошибки/пустые состояния, OCR-чекбокс с доступностью/причиной (T-014) и режим «Дубликаты» (T-015: группы по размеру и SHA-256, прогресс/отмена, открытие/показ/копирование, экспорт CSV/TXT в выбранную папку без перезаписи); «Настройки» также управляют OCR и использованием OCR-текста и автозапуском/расписанием (T-016: чекбокс, «При входе»/«По расписанию», `daily@ЧЧ:ММ`, статус/ошибка, синхронизация HKCU Run/Планировщика на Windows и systemd user на Linux); «Настройки» — параметры папки с автосохранением и валидацией, фильтры (ручные шаблоны + сетка групп 4×4, кнопки «Все группы»/«Снять»), сброс/удаление папки, «Общие» (язык, данные, «О программе», уровень логирования T-027); предупреждение о возможных правах администратора для папки вне профиля в «Сортировке»/«Настройках», модальные подтверждения перезаписи (политика, `ask`-конфликт, запуск) T-027; заблокированные системные папки показываются без обхода; «Журнал» — фильтр, детали, откат с подтверждением, прогрессом/отменой и причинами отказа, предупреждение о старых операциях в Program Files и отсутствующих каталогах `PATH`.
-- **Следующие задачи:** T-017 (упаковка/Win7/Linux), T-018 (тесты/бенчмарки), T-026/T-028/T-029 (долги), T-030 (OCR-пакет), T-031 (Docker-проверка других ОС).
+- **Упаковка (T-017):** иконка/версия PE (`build.rs` + `rc.exe`), portable zip и установщик Inno Setup 6.7.4, Win7 legacy (Rust 1.77.2 + Slint 1.9.2), Linux tar.gz/.deb (скрипт), `THIRD_PARTY_NOTICES.md`; подробности — в разделе [Сборка релизов и совместимость](#сборка-релизов-и-совместимость) и [design/017-packaging.md](design/017-packaging.md).
+- **Следующие задачи:** T-030 (OCR-пакет), T-031 (Docker-проверка Linux), T-018 (тесты/бенчмарки), T-026/T-028/T-029 (долги).
 - Текущее состояние: [STATUS.md](STATUS.md), план развития: [ROADMAP.md](ROADMAP.md), дизайн: [design/000-index.md](design/000-index.md).
 
 ## Требования к окружению
 
-- **Rust:** stable; проверено на **1.100.1** (`x86_64-pc-windows-msvc`). `sorter-app` требует Rust **1.95+** из-за Slint 1.19.1; `sorter-core` — edition 2021, `rust-version = 1.77` (для будущей Win7 legacy-сборки).
-- **Windows:** MSVC C++ Build Tools (x64) и Windows SDK. Проверено с Windows SDK `10.0.22000.0`.
+- **Rust:** stable; проверено на **1.100.1** (`x86_64-pc-windows-msvc`) и **1.77.2** (Win7 legacy staging). `sorter-app` требует Rust **1.95+** из-за Slint 1.19.1; `sorter-core` — edition 2021, `rust-version = 1.77`.
+- **Windows:** MSVC C++ Build Tools (x64) и Windows SDK (`rc.exe`/`dumpbin.exe`). Проверено с Windows SDK `10.0.22000.0`. Для установщика — Inno Setup 6.7.4 (`ISCC.exe`; не входит в дистрибутив, см. аудит в `docs/extensions/T-017-inno-setup.md`).
 - **Linux:** X11/Wayland и OpenGL для Slint/winit; сборка и тесты на Linux пока не проверялись. Для диалога выбора папки используются `zenity` или `kdialog` (опционально; без них — ручной ввод); для «Обзора» — `xdg-open` (открыть папку/показать в папке) и системный буфер обмена через `arboard`.
 - **Tesseract 5.x** с языками `rus` и `eng` — опционально для OCR (T-014): ищется в `PATH` или стандартных каталогах Windows; без него приложение работает, OCR-чекбоксы отключены с причиной. Проверено на Tesseract 5.4.0 (языки `eng`, `rus`, `osd`).
 
@@ -146,10 +147,52 @@ scripts/msvc-link.cmd          # локальный MSVC-wrapper (см. выше
 
 ## Сборка релизов и совместимость
 
-- **Windows 10/11 x64:** основная цель; проверено.
-- **Windows 7:** stable Rust не поддерживает Win7 с 1.78; планируется отдельная legacy-сборка на Rust 1.77.2 + Slint 1.9.2 (MSRV 1.77) и тест на Win7/VM (T-017).
-- **Linux x64:** цель проекта; сборка/тесты не проверялись.
-- **Установщик/portable:** T-017; перед бинарным релизом подготовить полные third-party notices (см. [THIRD_PARTY.md](THIRD_PARTY.md)) и Appropriate Legal Notices для GPLv3 (например, окно «О программе»).
+Дизайн упаковки — [design/017-packaging.md](design/017-packaging.md). Версия берётся из `[workspace.package] version` (`0.1.0`), иконка — `assets/icon.png`/`assets/icon.ico` (генерируется `python scripts/gen_icon.py`, Pillow нужен только для перегенерации). В `build.rs` Windows-сборки `rc.exe` из Windows SDK встраивает иконку и `VERSIONINFO` в `sorter.exe`; release-GUI собирается без консольного окна (`windows_subsystem = "windows"`). Новых Cargo-зависимостей для упаковки нет.
+
+### Windows 10/11 x64
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1
+```
+
+- Собирает `cargo build --release --locked -p sorter-app` с `RUSTFLAGS=-C target-feature=+crt-static` (или `-SkipBuild`), создаёт `dist/Sorter-<версия>-windows-x64-portable/` и `.zip`: `sorter.exe` без зависимости от `VCRUNTIME140.dll`/UCRT, пустой маркер `sorter.portable`, `LICENSE`, `THIRD_PARTY_NOTICES.md`, `README.txt`.
+- Компилирует `packaging/windows/installer.iss` через Inno Setup 6 (`ISCC.exe`; ищется в `ISCC`, `PATH`, `%LOCALAPPDATA%\Programs\Inno Setup 6`, `Program Files (x86)\Inno Setup 6`, `Program Files\Inno Setup 6`; можно передать `-IsccPath`). Установщик `dist/Sorter-<версия>-windows-x64-setup.exe` ставит `sorter.exe`, `LICENSE`, `THIRD_PARTY_NOTICES.md`, `README.txt` (без маркера) в `{autopf}\Sorter` по умолчанию для текущего пользователя (`PrivilegesRequired=lowest`), с возможностью выбрать установку для всех пользователей при наличии прав. Языки мастера — русский/английский, ярлык в «Пуск», опциональный ярлык на рабочем столе, деинсталлятор. `ChangesEnvironment=no`, `ChangesAssociations=no`, автозапуск не создаётся; удаление программы не трогает `%APPDATA%\Sorter`.
+- `-NoInstaller`/`-NoZip` — частичная сборка. Артефакты и `dist/SHA256SUMS.txt` создаются в `dist/` (игнорируется git).
+- Inno Setup 6.7.4 — инструмент сборки, не входит в дистрибутив; аудит (источник, SHA-256, Authenticode, установка только для текущего пользователя) — в локальном `docs/extensions/T-017-inno-setup.md`. Установщики не подписаны Authenticode (сертификата нет), поэтому SmartScreen может предупреждать о неизвестном издателе.
+- Проверка выполняется на временной установке в `target/test-tmp/...` (см. ниже) с удалением тестовых данных; реальные `Downloads`/`Documents` не используются.
+
+### Windows 7 legacy
+
+```powershell
+rustup toolchain install 1.77.2 --profile minimal
+powershell -ExecutionPolicy Bypass -File scripts\build-win7.ps1
+```
+
+- Скрипт создаёт изолированное дерево `target/win7-src/` (не меняет основной `Cargo.toml`/`Cargo.lock`), подменяет в `crates/sorter-app/Cargo.toml` версии `slint`/`slint-build` на `=1.9.2`, `rust-version = "1.77"` и `directories = "=5.0.1"` в `sorter-core`; использует закреплённый `packaging/win7/Cargo.lock`, собранный MSRV-совместимым резолвером Cargo для Rust 1.77.2; собирает с `RUSTFLAGS=-C target-feature=+crt-static` в `target/win7-target`.
+- Артефакты: `dist/Sorter-<версия>-win7-x64-portable/` + `.zip` и `dist/Sorter-<версия>-win7-x64-setup.exe` (`MinVersion=6.1sp1`). Иконка/версия и установщик те же, что у основной сборки.
+- `packaging/win7/Cargo.lock` обновляется только при изменении зависимостей: в staging-дереве запускается `cargo generate-lockfile` с `CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback` (современный Cargo учитывает `rust-version = "1.77"`), затем lock копируется в `packaging/win7/`; часть крейтов без `rust-version` закреплена вручную (см. [packaging/win7/README.md](../packaging/win7/README.md)). Сборка проверяется `cargo +1.77.2 check/build`.
+- Для совместимости с Windows 7 `folder_picker.rs` вызывает `CoTaskMemFree` напрямую из `ole32.dll` (а не через `windows-sys 0.61`, который импортирует `combase.dll`, отсутствующий в Win7). Проверено `dumpbin`: у legacy-exe нет импортов `combase.dll`, `VCRUNTIME140.dll` и `api-ms-win-crt-*`.
+- **Проверка на реальной Windows 7 SP1/VM обязательна**; запуск legacy-exe на Windows 10 (GUI, headless, установка/удаление) не заменяет её. Статус фактической проверки фиксируется в [STATUS.md](STATUS.md).
+
+### Linux x64
+
+```bash
+bash scripts/package-linux.sh
+```
+
+- На Linux собирает `cargo build --release --locked -p sorter-app`, создаёт `dist/Sorter-<версия>-linux-x64.tar.gz` (portable-каталог с `sorter`, `sorter.portable`, `README.txt`, `sorter.desktop`, `sorter.png`, `LICENSE`, `THIRD_PARTY_NOTICES.md`) и при наличии `dpkg-deb` — `dist/sorter_<версия>_amd64.deb` (`/usr/bin/sorter`, `.desktop`, иконка, документация; данные в `~/.local/share/sorter/`). `SKIP_BUILD=1` переиспользует готовый бинарник.
+- Сборка/запуск на Linux выполняется в контейнере в рамках T-031; на Windows-хосте Linux-артефакты не собираются и не считаются проверенными.
+
+### Сторонние уведомления
+
+`python scripts/gen_third_party_notices.py` читает `cargo metadata --locked` и файлы лицензий крейтов, дедуплицирует тексты по SHA-256 и пишет `THIRD_PARTY_NOTICES.md` в корень. Файл закоммичен и включается во все дистрибутивы вместе с `LICENSE`; после обновления `Cargo.lock` его нужно перегенерировать. Скрипт использует только стандартную библиотеку Python 3.
+
+### Совместимость
+
+- **Windows 10/11 x64:** основная цель; проверено (Rust 1.100.1, Slint 1.19.1, статический CRT; установщик `MinVersion=10.0`).
+- **Windows 7 SP1 x64:** отдельная legacy-сборка Rust 1.77.2 + Slint 1.9.2 + статический CRT; сборка и запуск на Windows 10 проверены, требуется проверка на реальной Win7/VM.
+- **Linux x64:** tar.gz + `.deb`; сборка/тесты — в Linux-контейнере (T-031).
+- **OCR:** в артефакты T-017 Tesseract не входит (используется установленный локально, как в T-014); опциональный OCR-пакет — T-030. Полные third-party notices — `THIRD_PARTY_NOTICES.md`, краткое описание — [THIRD_PARTY.md](THIRD_PARTY.md).
 
 ## Соглашения
 

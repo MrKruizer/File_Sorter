@@ -11,6 +11,10 @@
 *.yaml text eol=lf
 *.cmd text eol=crlf
 *.bat text eol=crlf
+*.sh text eol=lf
+*.ps1 text eol=lf
+*.iss text eol=lf
+*.desktop text eol=lf
 *.png binary
 *.jpg binary
 *.jpeg binary

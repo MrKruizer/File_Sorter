@@ -9,6 +9,8 @@
 # Dependencies (incl. local MCP memory server)
 node_modules/
 npm-debug.log*
+__pycache__/
+*.pyc
 
 # OpenCode / AI assistant tooling (local only, not part of the project)
 .opencode/
