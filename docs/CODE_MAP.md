@@ -30,21 +30,23 @@ crates/
       undo.rs               # безопасный откат, undo_block_reason, program_files_operations
       overview.rs           # обзор датированной структуры: scan_overview, load_day, type_counts, newest_day*
       search/
-        mod.rs              # публичные модули поиска (extract, index, query)
+        mod.rs              # публичные модули поиска (duplicates, extract, index, ocr, query)
         extract.rs          # кодировки (UTF-8/UTF-16/CP1251), TXT/код/CSV, PDF, DOCX/XLSX/PPTX, лимиты
         index.rs            # SearchIndex: SQLite FTS5 в <data>/indexes, инкрементальная индексация, OCR-ветка, отмена, remap_relocated
         ocr.rs              # Tesseract: детект/языки, запуск с лимитом 10 мин и отменой, очистка текста (T-014)
+        duplicates.rs       # Дубликаты: рекурсивный проход (skip data dir/hidden/symlink), группы size>0 + SHA-256, прогресс/отмена, CSV/TXT (T-015)
         query.rs            # SearchQuery/SearchResults: имя/содержимое/оба, И/ИЛИ, regex, регистр, фильтры, FTS/on-the-fly/OCR
   sorter-core/examples/
     search_bench.rs         # синтетический бенчмарк поиска на 10 000 файлов (target/test-tmp, самоочистка)
   sorter-app/               # Slint-приложение
     ui/app.slint            # окно, 5 вкладок: «Сортировка», «Обзор», «Поиск», «Настройки», «Журнал»; диалог подтверждения
     src/main.rs             # точка входа
-    src/controller.rs       # AppState, потоки, Timer, команды UI (сортировка, обзор, поиск/индексация, фильтры, PATH-предупреждение, выбор папки), диалог подтверждения
+    src/controller.rs       # AppState, потоки, Timer, команды UI (сортировка, обзор, поиск/индексация, дубликаты, фильтры, PATH-предупреждение, выбор папки), диалог подтверждения
     src/folder_picker.rs    # нативный выбор папки: SHBrowseForFolderW (Windows) / zenity,kdialog (Linux)
     src/overview_view.rs    # форматирование даты изменения, подписи/ширины чипов, метки дерева, детектор двойного клика (+ тесты)
     src/ocr_view.rs         # статусы OCR (Tesseract/языки/причины недоступности), готовность OCR (+ тесты)
     src/search_view.rs      # разбор фильтров поиска, подсветка совпадений сегментами, статусы индекса и итоги обновления, типы (+ тесты)
+    src/duplicates_view.rs  # сообщения/сводка и строки дубликатов, выбор строки, экспорт CSV/TXT без перезаписи (+ тесты)
     src/shell.rs            # открытие пути и показ в папке: explorer.exe (Windows) / xdg-open (Linux)
     src/i18n.rs             # RU/EN словари, тест паритета
     src/journal_view.rs     # форматирование журнала: статусы, счётчики, причины, итог отката, предупреждения Program Files/PATH (+ тесты)
@@ -64,7 +66,8 @@ UI (Slint callbacks)
       → sorter-core (scan → plan → execute → journal / undo)
         → файловая система, config.json, journal/, backups/
       ← события: PlanDone / Progress / ExecuteDone / UndoDone / OverviewDone /
-                 SearchStatsDone / SearchIndexProgress / SearchIndexDone / SearchProgress / SearchDone
+                 SearchStatsDone / SearchIndexProgress / SearchIndexDone / SearchProgress / SearchDone /
+                 DuplicatesProgress / DuplicatesDone
   ← Slint Timer 50 мс (активная задача, скан обзора, статистика/индексация/поиск или отложенное сохранение настроек)
   → обновление свойств и моделей Slint
 ```
@@ -77,6 +80,7 @@ UI (Slint callbacks)
 - Откат: `undo_operation` идёт в обратном порядке и проверяет `target_missing`, `source_exists`, `type_changed`, `modified_after_move` (размер и mtime; SHA-256 — для переноса между томами); `undo_block_reason` заранее отвечает, можно ли откатывать операцию. `program_files_operations` находит старые операции в Program Files, которые ещё можно откатить (откат разрешён для восстановления файлов).
 - Фильтры: `scan::filter_decision` — исключение (`exclude_groups`/`exclude_globs`) важнее включения; включение — OR выбранных групп типов (`include_groups`) и ручных шаблонов (`include_globs`, `.txt` = `*.txt`); не прошедшие получают `FileType::Other` → `<дата>/Прочее`; временные файлы следуют за постоянным; вложенные папки группами не фильтруются и в «Прочее» не переносятся. `config::normalize_glob_list`/`normalize_group_list` удаляют повторы, `AppConfig::normalize` мигрирует v1→v2.
 - Поиск (T-011, ядро; ревью 2026-12-22): `search::index::SearchIndex::open(data_paths, root)` открывает/создаёт `<data>/indexes/<hash>.sqlite` (FTS5, WAL; повреждённый заголовок/схема пересоздаются; метаданные пишутся только при изменении, поэтому stats/search не пишут в БД); `reindex(IndexOptions, cancel, progress)` обходит папку рекурсивно (без симлинков/скрытых/системных и без каталога данных Sorter), переизвлекает только новые/изменённые файлы (и при смене `max_text_kb`), пишет батчами по 100, после полного скана без ошибок обхода удаляет исчезнувшие; ошибки обхода и отмена сохраняют прежние опции/`last_indexed_at` и не удаляют записи; `search(query, cancel, progress)` — имя в Rust (с пересчётом смещений при Unicode-свёртке), обычный текст через FTS5 (`content : (...)` / `{content ocr_text} : (...)`, сниппет с маркерами совпавших токенов), regex/регистр по содержимому — on-the-fly с `extract_text`, только при `include_content=true`; составные расширения (`tar.gz`) и невалидные списки расширений обрабатываются в SQL, `rel_path` не выходит за root. `search::extract` — кодировки BOM/UTF-8/UTF-16/CP1251/chardetng, проверка фактического размера/симлинков, TXT/код/CSV/PDF/DOCX (обязателен `word/document.xml`)/XLSX/PPTX с лимитами и естественным порядком частей; `search::query` — `SearchQuery`, `SearchHit`, `MatchRange`, фильтры и лимит. `delete_index` вызывается при удалении папки из списка; UI вкладки «Поиск» (T-012) описан выше; индекс обновляется вручную, `remap_relocated` в UI пока не подключён.
+- Дубликаты (T-015): `search::duplicates::find_duplicates(root, skip, cancel, progress)` рекурсивно обходит папку (без скрытых/системных/симлинков и каталога данных Sorter), группирует файлы по размеру > 0, хэширует SHA-256 (`fsutil::sha256_file`, чанки 1 МиБ) только размерные группы ≥ 2; пустые файлы считаются в `empty_files`, ошибки чтения — в `errors`, отмена возвращает `DuplicateReport { cancelled: true, .. }`; `to_csv` (RFC 4180) и `to_txt` формируют отчёт. `duplicates_view.rs` строит строки (заголовки групп + файлы), сообщения/сводку, отображение строки → путь, пишет уникальный `sorter-duplicates-ГГГГММДД-ЧЧММСС[-N].csv|txt` с BOM через `create_new`. Контроллер: режим `search_duplicates_mode`, состояния `dup_running/request_id/request_key/cancel/progress/report/has_run/display_limit/selected/last_click/error/result`, события `DuplicatesProgress`/`DuplicatesDone`; «Отмена» выставляет также `dup_cancel`; смена папки/сортировка/откат сбрасывают состояние. UI «Поиска»: переключатель `Поиск | Дубликаты`, «Найти дубликаты»/«Повторить поиск», прогресс, таблица `Группа / файл · Путь / SHA-256 · Размер` с пагинацией 300, выбор строки, «Открыть»/двойной клик/«Показать в папке»/«Копировать путь», «Экспорт CSV»/«Экспорт TXT», пустые состояния/ошибки/отмена. Дизайн — [design/014-duplicates.md](design/014-duplicates.md).
 - OCR (T-014): `search::ocr::OcrTool::detect()` ищет Tesseract в PATH/стандартных каталогах Windows (`--version`, `--list-langs`, таймаут 5 с); `IndexOptions { ocr_enabled, ocr_languages }` хранятся в `meta`. `reindex` при `include_content && ocr_enabled` распознаёт только `Photo` (`tesseract <file> stdout -l <langs> --psm 3`, без shell, на Windows `CREATE_NO_WINDOW`), пишет текст в `files_fts.ocr_text`, состояния `ocr_ok`/`ocr_empty`/`ocr_error`; дедлайн 10 минут с первого фото (`OCR_PASS_LIMIT_SECS`), отмена/таймаут убивают процесс, сохраняют батчи и не обновляют текущий файл (`IndexReport { cancelled, ocr_timed_out }`). `query.rs` ищет `ocr_text` при `include_ocr=true` (FTS5 `{content ocr_text}` и on-the-fly для фото). `Controller` детектит Tesseract при старте, `ocr_view.rs` форматирует статусы; «Настройки» управляют `ocr_enabled`/`include_ocr_in_content`, «Поиск» — чекбоксом `include_ocr` (доступен, когда OCR включён для папки и разрешён в её настройках); смена OCR-настроек сбрасывает результаты поиска. Дизайн — [design/013-ocr.md](design/013-ocr.md).
 - Program Files и PATH: `PathGuard::check` безусловно блокирует Program Files / Program Files (x86) / ProgramW6432; `missing_path_entries` (при старте) ищет любые отсутствующие каталоги `PATH`; `PATH` и реестр не изменяются, при старте и в «Журнале» показывается предупреждение (о старых операциях в Program Files и отсутствующих каталогах `PATH`) с предложением откатить старые операции.
 - Защита PATH в плане: `build_plan` вызывает `path_protected_children(parent, current_path_entries())`; прямые дети `parent\X` (или прямые файлы при `PATH == parent`) получают `PlanItem::path_protected`. `SortPlan::resolve_path_warning(true)` помечает их `Skip`/`PathProtected`, `false` — принимает риск; до решения `has_pending_path_warning()` блокирует `execute_plan` и кнопку «Выполнить». UI: панель предупреждения с кнопками «Игнорировать эти папки» / «Сортировать всё равно».
@@ -95,7 +99,7 @@ UI (Slint callbacks)
 - Временные файлы следуют за постоянным; сироты пропускаются.
 - Папки с именем ровно из 4 цифр (`YYYY`) считаются контейнерами дат и не перемещаются.
 - «Обзор» — только чтение: не изменяет, не перемещает и не удаляет файлы; сканирует только датированные подпапки родительской папки, симлинки пропускает.
-- Индекс поиска только читает пользовательские файлы, хранится в каталоге данных приложения (`indexes/`), не индексирует сам каталог данных Sorter, не пишет текст файлов/запросы в логи и удаляется при удалении папки из списка. OCR использует только локальный Tesseract (если установлен), без сети; распознанный текст хранится в `files_fts.ocr_text`.
+- Индекс поиска только читает пользовательские файлы, хранится в каталоге данных приложения (`indexes/`), не индексирует сам каталог данных Sorter, не пишет текст файлов/запросы в логи и удаляется при удалении папки из списка. OCR использует только локальный Tesseract (если установлен), без сети; распознанный текст хранится в `files_fts.ocr_text`. Поиск дубликатов только читает файлы (пропуская каталог данных Sorter), ничего не удаляет и не перемещает; экспорт создаёт новый файл отчёта в выбранной пользователем папке и не перезаписывает существующие.
 - Тесты файловых операций — только во временных каталогах.
 
 ## Сборка и тесты

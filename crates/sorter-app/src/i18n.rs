@@ -174,6 +174,17 @@ pub fn apply_language(app: &AppWindow, language: Language) {
     app.set_t_overview_loading(s.get("overview_loading").into());
 
     // Search tab (static labels).
+    app.set_t_search_mode_search(s.get("search_view_search").into());
+    app.set_t_search_mode_duplicates(s.get("search_view_duplicates").into());
+    app.set_t_dup_scan(s.get("dup_scan").into());
+    app.set_t_dup_rescan(s.get("dup_rescan").into());
+    app.set_t_dup_hint(s.get("dup_hint").into());
+    app.set_t_dup_results_title(s.get("dup_results_title").into());
+    app.set_t_dup_col_file(s.get("dup_col_file").into());
+    app.set_t_dup_col_path(s.get("dup_col_path").into());
+    app.set_t_dup_col_size(s.get("dup_col_size").into());
+    app.set_t_dup_export_csv(s.get("dup_export_csv").into());
+    app.set_t_dup_export_txt(s.get("dup_export_txt").into());
     app.set_t_search_index(s.get("search_index").into());
     app.set_t_search_find(s.get("search_find").into());
     app.set_t_search_clear(s.get("search_clear").into());

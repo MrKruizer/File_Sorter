@@ -7,6 +7,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use chrono::Local;
 use slint::{ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel, Weak};
 use sorter_core::classify::FileType;
 use sorter_core::config::{
@@ -23,6 +24,9 @@ use sorter_core::plan::{
     build_plan, ConflictChoice, PlanSkipReason, PlanSummary, Resolution, SortPlan,
 };
 use sorter_core::scan::{EntryKind, SkipReason};
+use sorter_core::search::duplicates::{
+    find_duplicates, DuplicatePhase, DuplicateProgress, DuplicateReport,
+};
 use sorter_core::search::index::{
     delete_index, IndexOptions, IndexProgress, IndexReport, IndexStats, SearchIndex,
 };
@@ -32,6 +36,10 @@ use sorter_core::search::query::{
 };
 use sorter_core::undo::{program_files_operations, undo_block_reason, undo_operation};
 
+use crate::duplicates_view::{
+    build_duplicate_rows, duplicate_file_at, duplicate_selected_index, format_duplicate_report,
+    format_duplicate_summary, write_report_file,
+};
 use crate::folder_picker::{pick_folder, PickFolderOutcome};
 use crate::i18n::{apply_language, policy_labels, Language, Strings};
 use crate::journal_view::{
@@ -110,6 +118,16 @@ enum WorkerEvent {
         request_id: u64,
         folder_key: String,
         result: Result<SearchOutcome, CoreError>,
+    },
+    DuplicatesProgress {
+        request_id: u64,
+        folder_key: String,
+        progress: DuplicateProgress,
+    },
+    DuplicatesDone {
+        request_id: u64,
+        folder_key: String,
+        result: Result<DuplicateReport, CoreError>,
     },
 }
 
@@ -223,6 +241,20 @@ struct AppState {
     search_result: Option<(String, i32)>,
     search_clipboard: Option<arboard::Clipboard>,
     search_include_ocr: bool,
+    // Duplicates mode of the Search tab (read-only, independent of indexing)
+    search_duplicates_mode: bool,
+    dup_running: bool,
+    dup_request_id: u64,
+    dup_request_key: Option<String>,
+    dup_cancel: Option<Arc<AtomicBool>>,
+    dup_progress: Option<DuplicateProgress>,
+    dup_report: Option<DuplicateReport>,
+    dup_has_run: bool,
+    dup_display_limit: usize,
+    dup_selected: Option<PathBuf>,
+    dup_last_click: Option<(PathBuf, Instant)>,
+    dup_error: Option<String>,
+    dup_result: Option<(String, i32)>,
     ocr_availability: OcrAvailability,
 }
 
@@ -381,6 +413,19 @@ impl Controller {
             search_result: None,
             search_clipboard: None,
             search_include_ocr: true,
+            search_duplicates_mode: false,
+            dup_running: false,
+            dup_request_id: 0,
+            dup_request_key: None,
+            dup_cancel: None,
+            dup_progress: None,
+            dup_report: None,
+            dup_has_run: false,
+            dup_display_limit: SEARCH_UI_PAGE,
+            dup_selected: None,
+            dup_last_click: None,
+            dup_error: None,
+            dup_result: None,
             ocr_availability,
         };
         reload_journal(&mut state);
@@ -752,6 +797,78 @@ impl Controller {
         app.on_search_copy_selected(move || {
             if let Some(app) = weak.upgrade() {
                 ctrl.search_copy_selected(&app);
+            }
+        });
+
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        app.on_search_submode_selected(move |index| {
+            if let Some(app) = weak.upgrade() {
+                ctrl.search_submode_selected(&app, index);
+            }
+        });
+
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        app.on_duplicates_scan(move || {
+            if let Some(app) = weak.upgrade() {
+                ctrl.duplicates_scan(&app);
+            }
+        });
+
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        app.on_duplicates_load_more(move || {
+            if let Some(app) = weak.upgrade() {
+                ctrl.duplicates_load_more(&app);
+            }
+        });
+
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        app.on_duplicates_row_clicked(move |index| {
+            if let Some(app) = weak.upgrade() {
+                ctrl.duplicates_row_clicked(&app, index);
+            }
+        });
+
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        app.on_duplicates_open_selected(move || {
+            if let Some(app) = weak.upgrade() {
+                ctrl.duplicates_open_selected(&app);
+            }
+        });
+
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        app.on_duplicates_reveal_selected(move || {
+            if let Some(app) = weak.upgrade() {
+                ctrl.duplicates_reveal_selected(&app);
+            }
+        });
+
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        app.on_duplicates_copy_selected(move || {
+            if let Some(app) = weak.upgrade() {
+                ctrl.duplicates_copy_selected(&app);
+            }
+        });
+
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        app.on_duplicates_export_csv(move || {
+            if let Some(app) = weak.upgrade() {
+                ctrl.duplicates_export(&app, true);
+            }
+        });
+
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        app.on_duplicates_export_txt(move || {
+            if let Some(app) = weak.upgrade() {
+                ctrl.duplicates_export(&app, false);
             }
         });
 
@@ -1576,6 +1693,217 @@ impl Controller {
             if let Some(flag) = &state.search_cancel {
                 flag.store(true, Ordering::Relaxed);
             }
+            if let Some(flag) = &state.dup_cancel {
+                flag.store(true, Ordering::Relaxed);
+            }
+        }
+        self.refresh(app);
+    }
+
+    fn search_submode_selected(&self, app: &AppWindow, index: i32) {
+        {
+            let mut state = self.state.borrow_mut();
+            if state.search_indexing || state.search_running || state.dup_running {
+                return;
+            }
+            let next = index == 1;
+            if state.search_duplicates_mode == next {
+                return;
+            }
+            state.search_duplicates_mode = next;
+        }
+        app.set_folders_open(false);
+        app.set_search_type_open(false);
+        self.refresh(app);
+    }
+
+    fn duplicates_scan(&self, app: &AppWindow) {
+        let spawned = {
+            let mut state = self.state.borrow_mut();
+            flush_settings_save(&mut state);
+            spawn_duplicates(&mut state)
+        };
+        app.set_folders_open(false);
+        app.set_search_type_open(false);
+        if spawned {
+            self.start_timer(app);
+        }
+        self.refresh(app);
+    }
+
+    fn duplicates_load_more(&self, app: &AppWindow) {
+        {
+            let mut state = self.state.borrow_mut();
+            if state.search_indexing || state.search_running || state.dup_running {
+                return;
+            }
+            let Some(report) = state.dup_report.as_ref() else {
+                return;
+            };
+            let total: usize = report
+                .groups
+                .iter()
+                .map(|group| 1 + group.files.len())
+                .sum();
+            let shown = state.dup_display_limit.min(total);
+            if shown < total {
+                state.dup_display_limit = (shown + SEARCH_UI_PAGE).min(total);
+                state.dup_last_click = None;
+            } else {
+                return;
+            }
+        }
+        self.refresh(app);
+    }
+
+    fn duplicates_row_clicked(&self, app: &AppWindow, index: i32) {
+        let open_entry = {
+            let mut state = self.state.borrow_mut();
+            let Some(path) = state
+                .dup_report
+                .as_ref()
+                .and_then(|report| duplicate_file_at(report, index.max(0) as usize))
+            else {
+                return;
+            };
+            let now = Instant::now();
+            let is_double = is_double_click(
+                state.dup_last_click.as_ref(),
+                &path,
+                now,
+                OVERVIEW_DOUBLE_CLICK,
+            );
+            state.dup_selected = Some(path.clone());
+            state.dup_result = None;
+            if is_double {
+                state.dup_last_click = None;
+                Some(path)
+            } else {
+                state.dup_last_click = Some((path, now));
+                None
+            }
+        };
+        if let Some(path) = open_entry {
+            let outcome = open_path(&path);
+            self.set_duplicates_outcome(app, outcome, "overview_open_failed");
+        } else {
+            self.refresh(app);
+        }
+    }
+
+    fn duplicates_open_selected(&self, app: &AppWindow) {
+        let path = {
+            let state = self.state.borrow();
+            selected_duplicate_path(&state)
+        };
+        let Some(path) = path else {
+            return;
+        };
+        let outcome = open_path(&path);
+        self.set_duplicates_outcome(app, outcome, "overview_open_failed");
+    }
+
+    fn duplicates_reveal_selected(&self, app: &AppWindow) {
+        let path = {
+            let state = self.state.borrow();
+            selected_duplicate_path(&state)
+        };
+        let Some(path) = path else {
+            return;
+        };
+        let outcome = reveal_in_folder(&path);
+        self.set_duplicates_outcome(app, outcome, "overview_reveal_failed");
+    }
+
+    fn duplicates_copy_selected(&self, app: &AppWindow) {
+        let path = {
+            let state = self.state.borrow();
+            selected_duplicate_path(&state).map(|path| path.to_string_lossy().into_owned())
+        };
+        let Some(path) = path else {
+            return;
+        };
+        let outcome = {
+            let mut state = self.state.borrow_mut();
+            copy_to_clipboard(&mut state.search_clipboard, &path)
+        };
+        {
+            let mut state = self.state.borrow_mut();
+            let s = Strings::load(state.language);
+            state.dup_result = Some(match outcome {
+                Ok(()) => (s.text("overview_copied"), 1),
+                Err(message) => (s.format("overview_copy_failed", &[("msg", &message)]), 3),
+            });
+        }
+        self.refresh(app);
+    }
+
+    fn duplicates_export(&self, app: &AppWindow, csv: bool) {
+        let (report, title, start) = {
+            let state = self.state.borrow();
+            let Some(report) = state
+                .dup_report
+                .as_ref()
+                .filter(|report| !report.groups.is_empty())
+                .cloned()
+            else {
+                return;
+            };
+            let s = Strings::load(state.language);
+            (
+                report,
+                s.text("dup_export_pick_title"),
+                state.selected.clone(),
+            )
+        };
+        let folder = match pick_folder(&title, start.as_deref()) {
+            PickFolderOutcome::Selected(path) => path,
+            PickFolderOutcome::Cancelled => return,
+            PickFolderOutcome::Unavailable(message) => {
+                {
+                    let mut state = self.state.borrow_mut();
+                    let s = Strings::load(state.language);
+                    state.dup_result =
+                        Some((s.format("dup_export_unavailable", &[("msg", &message)]), 3));
+                }
+                self.refresh(app);
+                return;
+            }
+        };
+        let extension = if csv { "csv" } else { "txt" };
+        let content = if csv {
+            format!("\u{feff}{}", report.to_csv())
+        } else {
+            format!("\u{feff}{}", report.to_txt())
+        };
+        let outcome = write_report_file(&folder, extension, &content, Local::now());
+        {
+            let mut state = self.state.borrow_mut();
+            let s = Strings::load(state.language);
+            state.dup_result = Some(match outcome {
+                Ok(path) => (
+                    s.format("dup_export_done", &[("path", &path.to_string_lossy())]),
+                    1,
+                ),
+                Err(message) => (s.format("dup_export_failed", &[("msg", &message)]), 3),
+            });
+        }
+        self.refresh(app);
+    }
+
+    fn set_duplicates_outcome(
+        &self,
+        app: &AppWindow,
+        outcome: Result<(), String>,
+        error_key: &str,
+    ) {
+        {
+            let mut state = self.state.borrow_mut();
+            let s = Strings::load(state.language);
+            state.dup_result = match outcome {
+                Ok(()) => None,
+                Err(message) => Some((s.format(error_key, &[("msg", &message)]), 3)),
+            };
         }
         self.refresh(app);
     }
@@ -2465,6 +2793,7 @@ impl Controller {
                         && !st.search_stats_loading
                         && !st.search_indexing
                         && !st.search_running
+                        && !st.dup_running
                 };
                 if let Some(app) = weak.upgrade() {
                     refresh_all(&app, &state.borrow());
@@ -2761,6 +3090,9 @@ fn reset_search_state(state: &mut AppState) {
     if let Some(flag) = &state.search_cancel {
         flag.store(true, Ordering::Relaxed);
     }
+    if let Some(flag) = &state.dup_cancel {
+        flag.store(true, Ordering::Relaxed);
+    }
     state.search_stats = None;
     state.search_stats_key = None;
     state.search_stats_loading = false;
@@ -2783,6 +3115,32 @@ fn reset_search_state(state: &mut AppState) {
     state.search_error = None;
     state.search_form_error = None;
     state.search_result = None;
+    state.dup_running = false;
+    state.dup_request_id = state.dup_request_id.wrapping_add(1);
+    state.dup_request_key = None;
+    state.dup_cancel = None;
+    state.dup_progress = None;
+    state.dup_report = None;
+    state.dup_has_run = false;
+    state.dup_display_limit = SEARCH_UI_PAGE;
+    state.dup_selected = None;
+    state.dup_last_click = None;
+    state.dup_error = None;
+    state.dup_result = None;
+}
+
+fn selected_duplicate_path(state: &AppState) -> Option<PathBuf> {
+    let selected = state.dup_selected.as_ref()?;
+    let report = state.dup_report.as_ref()?;
+    if report
+        .groups
+        .iter()
+        .any(|group| group.files.iter().any(|path| path == selected))
+    {
+        Some(selected.clone())
+    } else {
+        None
+    }
 }
 
 fn folder_ocr_search_ready(state: &AppState, settings: &FolderSettings) -> bool {
@@ -2938,6 +3296,74 @@ fn spawn_search_index(state: &mut AppState) -> bool {
         })();
         let _ = tx.send(WorkerEvent::SearchIndexDone {
             folder_key: key,
+            result,
+        });
+    });
+    true
+}
+
+/// Starts a background duplicate search for the selected folder.
+///
+/// The pass is read-only; Sorter's own data directory is skipped. Returns
+/// `true` when a worker thread was spawned (the caller must start the timer).
+fn spawn_duplicates(state: &mut AppState) -> bool {
+    if state.search_indexing || state.search_running || state.dup_running {
+        return false;
+    }
+    let Some(path) = state.selected.clone() else {
+        return false;
+    };
+    let s = Strings::load(state.language);
+    if !path.is_dir() {
+        state.dup_error = Some(s.text("overview_error_missing"));
+        state.dup_report = None;
+        state.dup_has_run = false;
+        state.dup_selected = None;
+        return false;
+    }
+    if let Err(block) = state.guard.check(&path) {
+        state.dup_error = Some(format!(
+            "{}{}",
+            s.get("sort_status_blocked"),
+            block_reason_label(&s, block.reason())
+        ));
+        state.dup_report = None;
+        state.dup_has_run = false;
+        state.dup_selected = None;
+        return false;
+    }
+    let key = path_key(&path);
+    let cancel = Arc::new(AtomicBool::new(false));
+    state.dup_request_id = state.dup_request_id.wrapping_add(1);
+    let request_id = state.dup_request_id;
+    let tx = state.tx.clone();
+    let data_root = state.paths.root.clone();
+    state.dup_running = true;
+    state.dup_request_key = Some(key.clone());
+    state.dup_cancel = Some(Arc::clone(&cancel));
+    state.dup_progress = None;
+    state.dup_report = None;
+    state.dup_has_run = true;
+    state.dup_display_limit = SEARCH_UI_PAGE;
+    state.dup_selected = None;
+    state.dup_last_click = None;
+    state.dup_error = None;
+    state.dup_result = None;
+    let folder_key = key.clone();
+    std::thread::spawn(move || {
+        let progress_tx = tx.clone();
+        let progress_key = folder_key.clone();
+        let mut progress = |event: DuplicateProgress| {
+            let _ = progress_tx.send(WorkerEvent::DuplicatesProgress {
+                request_id,
+                folder_key: progress_key.clone(),
+                progress: event,
+            });
+        };
+        let result = find_duplicates(&path, Some(&data_root), &cancel, &mut progress);
+        let _ = tx.send(WorkerEvent::DuplicatesDone {
+            request_id,
+            folder_key,
             result,
         });
     });
@@ -3690,6 +4116,54 @@ fn apply_events(state: &mut AppState, events: Vec<WorkerEvent>) {
                     }
                 }
             }
+            WorkerEvent::DuplicatesProgress {
+                request_id,
+                folder_key,
+                progress,
+            } => {
+                if state.dup_running
+                    && state.dup_request_id == request_id
+                    && state.dup_request_key.as_deref() == Some(folder_key.as_str())
+                {
+                    state.dup_progress = Some(progress);
+                }
+            }
+            WorkerEvent::DuplicatesDone {
+                request_id,
+                folder_key,
+                result,
+            } => {
+                let current = state.dup_running
+                    && state.dup_request_id == request_id
+                    && state.dup_request_key.as_deref() == Some(folder_key.as_str());
+                if !current {
+                    continue;
+                }
+                state.dup_running = false;
+                state.dup_request_key = None;
+                state.dup_cancel = None;
+                state.dup_progress = None;
+                let s = Strings::load(state.language);
+                match result {
+                    Ok(report) => {
+                        state.dup_error = None;
+                        let (text, kind) = format_duplicate_report(&s, &report);
+                        state.dup_result = Some((text, kind));
+                        state.dup_report = Some(report);
+                        state.dup_selected = None;
+                        state.dup_last_click = None;
+                        state.dup_display_limit = SEARCH_UI_PAGE;
+                    }
+                    Err(err) => {
+                        state.dup_report = None;
+                        state.dup_has_run = false;
+                        state.dup_display_limit = SEARCH_UI_PAGE;
+                        state.dup_selected = None;
+                        state.dup_last_click = None;
+                        state.dup_error = Some(s.format("dup_error", &[("msg", &err.to_string())]));
+                    }
+                }
+            }
         }
     }
 }
@@ -3753,7 +4227,7 @@ fn format_operation_result(language: Language, operation: &OperationRecord) -> (
     (text, kind)
 }
 
-fn format_size(bytes: u64) -> String {
+pub(crate) fn format_size(bytes: u64) -> String {
     if bytes < 1024 {
         return format!("{bytes} B");
     }
@@ -4330,11 +4804,12 @@ fn refresh_all(app: &AppWindow, state: &AppState) {
         },
         None => (false, String::new()),
     };
-    let search_working = state.search_indexing || state.search_running;
+    let search_working = state.search_indexing || state.search_running || state.dup_running;
     let search_input_enabled =
         search_folder_ready && !search_working && !state.search_stats_loading;
     app.set_search_input_enabled(search_input_enabled);
     app.set_search_busy(search_working);
+    app.set_search_mode_duplicates(state.search_duplicates_mode);
     app.set_search_can_index(search_input_enabled);
     app.set_search_can_run(search_input_enabled && !state.search_query.trim().is_empty());
     app.set_search_can_clear(
@@ -4350,7 +4825,10 @@ fn refresh_all(app: &AppWindow, state: &AppState) {
                 || state.search_has_run),
     );
     app.set_search_can_cancel(
-        search_working && (state.search_index_cancel.is_some() || state.search_cancel.is_some()),
+        search_working
+            && (state.search_index_cancel.is_some()
+                || state.search_cancel.is_some()
+                || state.dup_cancel.is_some()),
     );
     let index_empty = state
         .search_stats
@@ -4441,7 +4919,32 @@ fn refresh_all(app: &AppWindow, state: &AppState) {
     };
     app.set_search_index_status(SharedString::from(search_index_status));
 
-    let (search_progress, search_progress_text) = if state.search_indexing {
+    let (search_progress, search_progress_text) = if state.dup_running {
+        match &state.dup_progress {
+            Some(progress) if progress.phase == DuplicatePhase::Hashing && progress.total > 0 => (
+                (progress.done as f32 / progress.total as f32).clamp(0.0, 1.0),
+                format!(
+                    "{} / {} · {}",
+                    progress.done, progress.total, progress.current
+                ),
+            ),
+            Some(progress) if progress.phase == DuplicatePhase::Scanning => (
+                0.0,
+                s.format(
+                    "dup_scanning",
+                    &[
+                        ("done", &progress.done.to_string()),
+                        ("current", &progress.current),
+                    ],
+                ),
+            ),
+            Some(progress) => (
+                0.0,
+                format!("{} · {}", s.get("dup_running"), progress.current),
+            ),
+            None => (0.0, s.text("dup_running")),
+        }
+    } else if state.search_indexing {
         match &state.search_index_progress {
             Some(progress) if progress.total > 0 => (
                 (progress.done as f32 / progress.total as f32).clamp(0.0, 1.0),
@@ -4478,7 +4981,7 @@ fn refresh_all(app: &AppWindow, state: &AppState) {
     app.set_search_progress_text(SharedString::from(search_progress_text));
 
     let search_error_text = if !search_folder_error.is_empty() {
-        search_folder_error
+        search_folder_error.clone()
     } else {
         state
             .search_error
@@ -4589,6 +5092,97 @@ fn refresh_all(app: &AppWindow, state: &AppState) {
         String::new()
     };
     app.set_search_note_text(SharedString::from(search_note));
+
+    // Duplicates mode of the Search tab.
+    let duplicates_can_scan = search_folder_ready && !search_working;
+    let duplicates_scan_label = if state.dup_has_run {
+        s.text("dup_rescan")
+    } else {
+        s.text("dup_scan")
+    };
+    app.set_duplicates_can_scan(duplicates_can_scan);
+    app.set_duplicates_scan_label(SharedString::from(duplicates_scan_label));
+    let duplicates_error_text = if !search_folder_error.is_empty() {
+        search_folder_error.clone()
+    } else {
+        state.dup_error.clone().unwrap_or_default()
+    };
+    app.set_duplicates_error_text(SharedString::from(duplicates_error_text));
+    if let Some((text, kind)) = &state.dup_result {
+        app.set_duplicates_result_text(SharedString::from(text.clone()));
+        app.set_duplicates_result_kind(*kind);
+    } else {
+        app.set_duplicates_result_text(SharedString::default());
+        app.set_duplicates_result_kind(0);
+    }
+    let dup_report = state.dup_report.as_ref();
+    let (dup_rows, dup_total) = match dup_report {
+        Some(report) => build_duplicate_rows(report, &s, state.dup_display_limit),
+        None => (Vec::new(), 0),
+    };
+    let dup_title = match dup_report {
+        Some(report) if !report.groups.is_empty() => s.format(
+            "dup_results_title_count",
+            &[("n", &report.groups.len().to_string())],
+        ),
+        _ => s.text("dup_results_title"),
+    };
+    let dup_summary = dup_report
+        .filter(|report| !report.groups.is_empty())
+        .map(|report| format_duplicate_summary(&s, report))
+        .unwrap_or_default();
+    let dup_selected_index = dup_report
+        .and_then(|report| {
+            duplicate_selected_index(
+                report,
+                state.dup_selected.as_deref(),
+                state.dup_display_limit,
+            )
+        })
+        .map(|index| index as i32)
+        .unwrap_or(-1);
+    app.set_duplicates_title_text(SharedString::from(dup_title));
+    app.set_duplicates_summary_text(SharedString::from(dup_summary));
+    app.set_duplicates_rows(ModelRc::new(VecModel::from(dup_rows.clone())));
+    app.set_duplicates_selected_index(dup_selected_index);
+    app.set_duplicates_has_selected(dup_selected_index >= 0);
+    let dup_has_more = !search_working && dup_rows.len() < dup_total;
+    app.set_duplicates_has_more(dup_has_more);
+    app.set_duplicates_can_export(
+        !search_working && dup_report.is_some_and(|report| !report.groups.is_empty()),
+    );
+    let dup_note = if dup_total > 0 {
+        format!(
+            "{}: {} / {}",
+            s.get("sort_shown"),
+            dup_rows.len(),
+            dup_total
+        )
+    } else {
+        String::new()
+    };
+    app.set_duplicates_note_text(SharedString::from(dup_note));
+    let (dup_empty_text, dup_empty_go_sort) = if folders.is_empty() {
+        (s.text("search_no_folders"), true)
+    } else if !search_folder_ready {
+        (s.text("search_need_folder"), false)
+    } else if !dup_rows.is_empty() {
+        (String::new(), false)
+    } else if state.dup_running {
+        (s.text("dup_running"), false)
+    } else if let Some(report) = dup_report {
+        if report.cancelled && report.groups.is_empty() {
+            (s.text("dup_cancelled_short"), false)
+        } else if report.groups.is_empty() {
+            (s.text("dup_report_none"), false)
+        } else {
+            (String::new(), false)
+        }
+    } else {
+        (s.text("dup_prompt"), false)
+    };
+    app.set_duplicates_empty_text(SharedString::from(dup_empty_text));
+    app.set_duplicates_empty_go_sort(dup_empty_go_sort);
 
     // ----- Settings tab -------------------------------------------------
     app.set_settings_folder_count(folders.len() as i32);

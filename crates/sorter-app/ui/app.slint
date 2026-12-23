@@ -71,6 +71,13 @@ struct SearchRow {
     snippet4: string,
 }
 
+struct DuplicateRow {
+    name: string,
+    path: string,
+    size: string,
+    header: bool,
+}
+
 component TabButton inherits Rectangle {
     in property <string> label;
     in property <bool> selected;
@@ -367,6 +374,17 @@ export component AppWindow inherits Window {
     in property <string> t-overview-loading;
 
     // Search tab i18n
+    in property <string> t-search-mode-search;
+    in property <string> t-search-mode-duplicates;
+    in property <string> t-dup-scan;
+    in property <string> t-dup-rescan;
+    in property <string> t-dup-hint;
+    in property <string> t-dup-results-title;
+    in property <string> t-dup-col-file;
+    in property <string> t-dup-col-path;
+    in property <string> t-dup-col-size;
+    in property <string> t-dup-export-csv;
+    in property <string> t-dup-export-txt;
     in property <string> t-search-index;
     in property <string> t-search-find;
     in property <string> t-search-clear;
@@ -557,6 +575,22 @@ export component AppWindow inherits Window {
     in property <bool> search-ocr-ready: false;
     in property <string> search-ocr-hint;
     in property <int> search-ocr-hint-kind: 0;
+    in property <bool> search-mode-duplicates: false;
+    in property <bool> duplicates-can-scan: false;
+    in property <string> duplicates-scan-label;
+    in property <string> duplicates-title-text;
+    in property <string> duplicates-summary-text;
+    in property <string> duplicates-error-text;
+    in property <string> duplicates-result-text;
+    in property <int> duplicates-result-kind: 0;
+    in property <string> duplicates-empty-text;
+    in property <bool> duplicates-empty-go-sort: false;
+    in property <[DuplicateRow]> duplicates-rows;
+    in property <int> duplicates-selected-index: -1;
+    in property <bool> duplicates-has-selected: false;
+    in property <bool> duplicates-has-more: false;
+    in property <string> duplicates-note-text;
+    in property <bool> duplicates-can-export: false;
 
     // Settings state
     in property <int> settings-folder-count: 0;
@@ -671,6 +705,15 @@ export component AppWindow inherits Window {
     callback search-open-selected();
     callback search-reveal-selected();
     callback search-copy-selected();
+    callback search-submode-selected(int);
+    callback duplicates-scan();
+    callback duplicates-load-more();
+    callback duplicates-row-clicked(int);
+    callback duplicates-open-selected();
+    callback duplicates-reveal-selected();
+    callback duplicates-copy-selected();
+    callback duplicates-export-csv();
+    callback duplicates-export-txt();
 
     callback settings-folder-selected(int);
     callback settings-general-selected();
@@ -1968,13 +2011,43 @@ export component AppWindow inherits Window {
                                 }
                             }
 
-                            SmallButton {
+                            OptionButton {
+                                label: root.t-search-mode-search;
+                                width: 96px;
+                                selected: !root.search-mode-duplicates;
+                                active: !root.search-busy;
+                                clicked => {
+                                    root.search-submode-selected(0);
+                                }
+                            }
+
+                            OptionButton {
+                                label: root.t-search-mode-duplicates;
+                                width: 124px;
+                                selected: root.search-mode-duplicates;
+                                active: !root.search-busy;
+                                clicked => {
+                                    root.search-submode-selected(1);
+                                }
+                            }
+
+                            if !root.search-mode-duplicates : SmallButton {
                                 label: root.t-search-index;
                                 width: 156px;
                                 primary: root.search-index-primary && root.search-can-index;
                                 active: root.search-can-index;
                                 clicked => {
                                     root.search-index();
+                                }
+                            }
+
+                            if root.search-mode-duplicates : SmallButton {
+                                label: root.duplicates-scan-label;
+                                width: 170px;
+                                primary: root.duplicates-can-scan && root.duplicates-rows.length == 0;
+                                active: root.duplicates-can-scan;
+                                clicked => {
+                                    root.duplicates-scan();
                                 }
                             }
 
@@ -2035,6 +2108,11 @@ export component AppWindow inherits Window {
                                 }
                             }
                         }
+
+                        if !root.search-mode-duplicates : VerticalLayout {
+                            width: 100%;
+                            vertical-stretch: 1;
+                            spacing: 8px;
 
                         // Query row
                         HorizontalLayout {
@@ -2662,6 +2740,273 @@ export component AppWindow inherits Window {
                                         width: 128px;
                                         clicked => {
                                             root.search-load-more();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        }
+
+                        // Duplicates mode: read-only groups by size + SHA-256.
+                        if root.search-mode-duplicates : VerticalLayout {
+                            width: 100%;
+                            vertical-stretch: 1;
+                            spacing: 8px;
+
+                            Text {
+                                text: root.t-dup-hint;
+                                color: #5D6675;
+                                font-size: 12px;
+                                wrap: word-wrap;
+                            }
+
+                            if root.search-busy : Rectangle {
+                                height: 6px;
+                                border-radius: 3px;
+                                background: #E5E7EB;
+
+                                Rectangle {
+                                    width: parent.width * root.search-progress;
+                                    border-radius: 3px;
+                                    background: #2563EB;
+                                }
+                            }
+
+                            if root.search-progress-text != "" : Text {
+                                text: root.search-progress-text;
+                                color: #5D6675;
+                                font-size: 12px;
+                                overflow: elide;
+                            }
+
+                            if root.duplicates-error-text != "" : Text {
+                                text: root.duplicates-error-text;
+                                color: #B91C1C;
+                                font-size: 13px;
+                                font-weight: 600;
+                                wrap: word-wrap;
+                            }
+
+                            if root.duplicates-result-text != "" : Text {
+                                text: root.duplicates-result-text;
+                                color: root.duplicates-result-kind == 3 ? #B91C1C : (root.duplicates-result-kind == 2 ? #B45309 : #15803D);
+                                font-size: 13px;
+                                font-weight: 600;
+                                wrap: word-wrap;
+                            }
+
+                            Rectangle {
+                                vertical-stretch: 1;
+                                background: #FFFFFF;
+                                border-radius: 6px;
+                                border-width: 1px;
+                                border-color: #D8DCE3;
+
+                                VerticalLayout {
+                                    width: parent.width;
+                                    height: parent.height;
+                                    padding: 10px;
+                                    spacing: 8px;
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+
+                                        Text {
+                                            text: root.duplicates-title-text;
+                                            color: #1B1F27;
+                                            font-size: 15px;
+                                            font-weight: 600;
+                                            horizontal-stretch: 1;
+                                            vertical-alignment: center;
+                                        }
+
+                                        SmallButton {
+                                            label: root.t-overview-open;
+                                            width: 84px;
+                                            active: root.duplicates-has-selected;
+                                            clicked => {
+                                                root.duplicates-open-selected();
+                                            }
+                                        }
+
+                                        SmallButton {
+                                            label: root.t-overview-reveal;
+                                            width: 138px;
+                                            active: root.duplicates-has-selected;
+                                            clicked => {
+                                                root.duplicates-reveal-selected();
+                                            }
+                                        }
+
+                                        SmallButton {
+                                            label: root.t-overview-copy;
+                                            width: 128px;
+                                            active: root.duplicates-has-selected;
+                                            clicked => {
+                                                root.duplicates-copy-selected();
+                                            }
+                                        }
+
+                                        SmallButton {
+                                            label: root.t-dup-export-csv;
+                                            width: 114px;
+                                            active: root.duplicates-can-export;
+                                            clicked => {
+                                                root.duplicates-export-csv();
+                                            }
+                                        }
+
+                                        SmallButton {
+                                            label: root.t-dup-export-txt;
+                                            width: 114px;
+                                            active: root.duplicates-can-export;
+                                            clicked => {
+                                                root.duplicates-export-txt();
+                                            }
+                                        }
+                                    }
+
+                                    if root.duplicates-summary-text != "" : Text {
+                                        text: root.duplicates-summary-text;
+                                        color: #5D6675;
+                                        font-size: 12px;
+                                        overflow: elide;
+                                    }
+
+                                    Rectangle {
+                                        vertical-stretch: 1;
+                                        background: #FFFFFF;
+                                        border-radius: 4px;
+                                        border-width: 1px;
+                                        border-color: #E5E7EB;
+
+                                        if root.duplicates-rows.length == 0 : VerticalLayout {
+                                            width: 100%;
+                                            height: 100%;
+                                            alignment: center;
+                                            padding: 20px;
+                                            spacing: 12px;
+
+                                            Text {
+                                                text: root.duplicates-empty-text;
+                                                color: #5D6675;
+                                                font-size: 14px;
+                                                wrap: word-wrap;
+                                                horizontal-alignment: center;
+                                            }
+
+                                            if root.duplicates-empty-go-sort : HorizontalLayout {
+                                                alignment: center;
+
+                                                SmallButton {
+                                                    label: root.t-search-go-sort;
+                                                    width: 196px;
+                                                    primary: true;
+                                                    clicked => {
+                                                        root.tab-selected(0);
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        if root.duplicates-rows.length > 0 : ScrollView {
+                                            width: 100%;
+                                            height: 100%;
+
+                                            VerticalLayout {
+                                                width: 100%;
+                                                spacing: 0;
+                                                alignment: start;
+
+                                                Rectangle {
+                                                    width: 100%;
+                                                    height: 28px;
+                                                    background: #EEF1F5;
+
+                                                    HorizontalLayout {
+                                                        width: 100%;
+                                                        padding-left: 8px;
+                                                        padding-right: 8px;
+                                                        spacing: 6px;
+
+                                                        Text { text: root.t-dup-col-file; width: 400px; horizontal-alignment: left; vertical-alignment: center; color: #5D6675; font-size: 12px; font-weight: 600; overflow: elide; }
+                                                        Text { text: root.t-dup-col-path; horizontal-stretch: 1; horizontal-alignment: left; vertical-alignment: center; color: #5D6675; font-size: 12px; font-weight: 600; overflow: elide; }
+                                                        Text { text: root.t-dup-col-size; width: 120px; color: #5D6675; font-size: 12px; font-weight: 600; horizontal-alignment: right; vertical-alignment: center; overflow: elide; }
+                                                    }
+                                                }
+
+                                                for row[idx] in root.duplicates-rows : Rectangle {
+                                                    width: 100%;
+                                                    height: 32px;
+                                                    background: row.header ? #F1F5F9 : (root.duplicates-selected-index == idx ? #EFF6FF : (Math.mod(idx, 2) == 0 ? #FFFFFF : #FAFBFC));
+
+                                                    HorizontalLayout {
+                                                        width: 100%;
+                                                        padding-left: 8px;
+                                                        padding-right: 8px;
+                                                        spacing: 6px;
+
+                                                        Text {
+                                                            text: row.name;
+                                                            width: 400px;
+                                                            horizontal-alignment: left;
+                                                            color: root.duplicates-selected-index == idx ? #1D4ED8 : #1B1F27;
+                                                            font-size: 13px;
+                                                            font-weight: row.header ? 600 : (root.duplicates-selected-index == idx ? 600 : 400);
+                                                            overflow: elide;
+                                                            vertical-alignment: center;
+                                                        }
+
+                                                        Text {
+                                                            text: row.path;
+                                                            horizontal-stretch: 1;
+                                                            horizontal-alignment: left;
+                                                            color: row.header ? #5D6675 : #5D6675;
+                                                            font-size: 12px;
+                                                            overflow: elide;
+                                                            vertical-alignment: center;
+                                                        }
+
+                                                        Text {
+                                                            text: row.size;
+                                                            width: 120px;
+                                                            horizontal-alignment: right;
+                                                            color: #5D6675;
+                                                            font-size: 12px;
+                                                            overflow: elide;
+                                                            vertical-alignment: center;
+                                                        }
+                                                    }
+
+                                                    TouchArea {
+                                                        enabled: !row.header;
+                                                        mouse-cursor: pointer;
+                                                        clicked => {
+                                                            root.duplicates-row-clicked(idx);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+
+                                        Text {
+                                            text: root.duplicates-note-text;
+                                            color: #9AA3B2;
+                                            font-size: 12px;
+                                            horizontal-stretch: 1;
+                                            vertical-alignment: center;
+                                        }
+
+                                        if root.duplicates-has-more : SmallButton {
+                                            label: root.t-overview-load-more;
+                                            width: 128px;
+                                            clicked => {
+                                                root.duplicates-load-more();
+                                            }
                                         }
                                     }
                                 }
