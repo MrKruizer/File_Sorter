@@ -19,6 +19,7 @@ use sorter_core::config::{
 use sorter_core::error::CoreError;
 use sorter_core::execute::{execute_plan, ExecProgress};
 use sorter_core::journal::{ItemState, Journal, OperationRecord, OperationStatus};
+use sorter_core::logging::{self, LogLevel};
 use sorter_core::overview::{load_day, scan_overview, DayContents, DayEntry, DayKey, OverviewTree};
 use sorter_core::path_guard::{missing_path_entries, PathGuard};
 use sorter_core::paths::{normalize_path, path_key, DataPaths};
@@ -51,6 +52,7 @@ use crate::journal_view::{
 };
 use crate::ocr_view::{format_ocr_status, ocr_tool_ready};
 use crate::overview_view::{chip_label, chip_width, format_modified, is_double_click, tree_label};
+use crate::safety_view::{is_outside_profile, user_home_dir};
 use crate::search_view::{
     format_index_report, format_index_status, hit_segments, parse_date, parse_extensions,
     parse_size_kb, type_filter_at, type_filter_labels,
@@ -144,8 +146,23 @@ struct SettingsErrors {
 }
 
 enum ConfirmAction {
-    Undo { op_id: String },
-    RemoveFolder { path: PathBuf },
+    Undo {
+        op_id: String,
+    },
+    RemoveFolder {
+        path: PathBuf,
+    },
+    /// Choosing the overwrite policy requires an explicit confirmation.
+    SelectPolicy {
+        path: PathBuf,
+        policy: ConflictPolicy,
+    },
+    /// Resolving an `ask` conflict with "Overwrite" requires confirmation.
+    ResolveOverwrite {
+        apply_all: bool,
+    },
+    /// The overwrite policy also confirms at execution start.
+    ExecuteOverwrite,
 }
 
 #[derive(Clone, Copy)]
@@ -183,8 +200,11 @@ struct AppState {
     settings_save_error: Option<String>,
     autostart_error: Option<String>,
     lang_mismatch: bool,
-    // Modal confirmation (undo, remove folder)
+    // Modal confirmation (undo, remove folder, overwrite)
     confirm: Option<ConfirmAction>,
+    /// Transient flag set when the overwrite confirmation at execution start
+    /// was accepted; `execute` consumes it and resets it.
+    overwrite_confirmed: bool,
     // Journal tab
     journal: Journal,
     operations: Vec<OperationRecord>,
@@ -364,6 +384,7 @@ impl Controller {
             autostart_error: None,
             lang_mismatch: false,
             confirm: None,
+            overwrite_confirmed: false,
             journal,
             operations: Vec::new(),
             journal_filter_key: None,
@@ -456,6 +477,17 @@ impl Controller {
             };
             state.result = Some((text, previous_kind.max(notice_kind)));
         }
+        log_event(
+            &state,
+            LogLevel::Info,
+            &format!(
+                "sorter {} started: data={} language={:?} log_level={}",
+                sorter_core::CORE_VERSION,
+                state.paths.root.display(),
+                state.language,
+                state.config.advanced.log_level
+            ),
+        );
         Self {
             state: Rc::new(RefCell::new(state)),
             timer: Rc::new(Timer::default()),
@@ -1041,6 +1073,14 @@ impl Controller {
             }
         });
 
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        app.on_log_level_selected(move |index| {
+            if let Some(app) = weak.upgrade() {
+                ctrl.log_level_selected(&app, index);
+            }
+        });
+
         // Journal tab
         let weak = app.as_weak();
         let ctrl = Rc::clone(self);
@@ -1164,6 +1204,31 @@ impl Controller {
         self.refresh(app);
     }
 
+    fn log_level_selected(&self, app: &AppWindow, index: i32) {
+        {
+            let mut state = self.state.borrow_mut();
+            let level = match index {
+                0 => "error",
+                1 => "warn",
+                2 => "info",
+                _ => "debug",
+            };
+            if state.config.advanced.log_level == level {
+                return;
+            }
+            state.config.advanced.log_level = level.to_owned();
+            persist(&mut state);
+            // Record the change at Info; switching to warn/error hides it,
+            // which is expected for the selected level.
+            log_event(
+                &state,
+                LogLevel::Info,
+                &format!("log level changed to {level}"),
+            );
+        }
+        self.refresh(app);
+    }
+
     fn select_folder(&self, app: &AppWindow, index: usize) {
         let worker_spawned = {
             let mut state = self.state.borrow_mut();
@@ -1277,21 +1342,26 @@ impl Controller {
                 return;
             };
             let policy = policy_from_index(index);
-            let changed = {
-                let settings = state.config.ensure_folder(&path);
-                if settings.conflict_policy != policy {
-                    settings.conflict_policy = policy;
-                    true
-                } else {
-                    false
-                }
-            };
-            if changed {
-                invalidate_plan(&mut state, "sort_policy_changed");
-                if persist(&mut state) {
-                    state.settings_saved_note = true;
-                    state.settings_save_error = None;
-                }
+            let current = state
+                .config
+                .folder(&path)
+                .map(|settings| settings.conflict_policy)
+                .unwrap_or_default();
+            if current == policy {
+                return;
+            }
+            if policy == ConflictPolicy::Overwrite {
+                let s = Strings::load(state.language);
+                show_confirm(
+                    app,
+                    &s.text("confirm_overwrite_title"),
+                    &s.text("confirm_overwrite_policy_message"),
+                    &s.text("confirm_overwrite_ok"),
+                    &s.text("confirm_cancel"),
+                );
+                state.confirm = Some(ConfirmAction::SelectPolicy { path, policy });
+            } else {
+                apply_policy_choice(&mut state, &path, policy);
             }
         }
         self.refresh(app);
@@ -1330,6 +1400,11 @@ impl Controller {
                 self.refresh(app);
                 return;
             }
+            log_event(
+                &state,
+                LogLevel::Info,
+                &format!("sort analyze started: folder={}", path.display()),
+            );
             let tx = state.tx.clone();
             let guard = state.guard.clone();
             state.job = Some(JobKind::Analyze);
@@ -1375,6 +1450,40 @@ impl Controller {
             if plan.summary().to_move == 0 {
                 return;
             }
+            if plan.policy == ConflictPolicy::Overwrite && !state.overwrite_confirmed {
+                let overwrites = plan
+                    .items
+                    .iter()
+                    .filter(|item| item.resolution == Resolution::Overwrite)
+                    .count();
+                if overwrites > 0 {
+                    let s = Strings::load(state.language);
+                    let message = s.format(
+                        "confirm_overwrite_execute_message",
+                        &[("n", &overwrites.to_string())],
+                    );
+                    show_confirm(
+                        app,
+                        &s.text("confirm_overwrite_title"),
+                        &message,
+                        &s.text("confirm_overwrite_ok"),
+                        &s.text("confirm_cancel"),
+                    );
+                    state.confirm = Some(ConfirmAction::ExecuteOverwrite);
+                    return;
+                }
+            }
+            state.overwrite_confirmed = false;
+            log_event(
+                &state,
+                LogLevel::Info,
+                &format!(
+                    "sort execute started: folder={} items={} to_move={}",
+                    plan.parent.display(),
+                    plan.items.len(),
+                    plan.summary().to_move
+                ),
+            );
             let tx = state.tx.clone();
             let paths = state.paths.clone();
             let cancel = Arc::new(AtomicBool::new(false));
@@ -1415,7 +1524,7 @@ impl Controller {
             let Some(plan) = state.plan.clone() else {
                 return;
             };
-            let mut updated = (*plan).clone();
+            let updated = (*plan).clone();
             let Some(index) = updated
                 .items
                 .iter()
@@ -1428,15 +1537,32 @@ impl Controller {
                 1 => ConflictChoice::Skip,
                 _ => ConflictChoice::Overwrite,
             };
-            match updated.resolve_conflict(index, choice, apply_to_all) {
-                Ok(()) => {
-                    state.plan = Some(Arc::new(updated));
-                    state.result = None;
-                }
-                Err(err) => {
-                    state.plan = Some(Arc::new(updated));
-                    state.result = Some((format_error(state.language, &err), 3));
-                }
+            if choice == ConflictChoice::Overwrite {
+                let s = Strings::load(state.language);
+                let pending = updated.pending_conflicts();
+                let message = if apply_to_all && pending > 1 {
+                    s.format(
+                        "confirm_overwrite_all_message",
+                        &[("n", &pending.to_string())],
+                    )
+                } else {
+                    s.format(
+                        "confirm_overwrite_conflict_message",
+                        &[("target", &updated.items[index].target.to_string_lossy())],
+                    )
+                };
+                show_confirm(
+                    app,
+                    &s.text("confirm_overwrite_title"),
+                    &message,
+                    &s.text("confirm_overwrite_ok"),
+                    &s.text("confirm_cancel"),
+                );
+                state.confirm = Some(ConfirmAction::ResolveOverwrite {
+                    apply_all: apply_to_all,
+                });
+            } else {
+                apply_conflict_choice(&mut state, choice, apply_to_all);
             }
         }
         self.refresh(app);
@@ -2845,6 +2971,7 @@ impl Controller {
     fn confirm_accept(&self, app: &AppWindow) {
         app.set_confirm_visible(false);
         let mut stats_spawned = false;
+        let mut run_execute = false;
         let spawned = {
             let mut state = self.state.borrow_mut();
             let Some(action) = state.confirm.take() else {
@@ -2897,6 +3024,7 @@ impl Controller {
                     if state.job.is_some() {
                         false
                     } else {
+                        log_event(&state, LogLevel::Info, &format!("undo started: op={op_id}"));
                         let cancel = Arc::new(AtomicBool::new(false));
                         let tx = state.tx.clone();
                         let paths = state.paths.clone();
@@ -2916,9 +3044,26 @@ impl Controller {
                         true
                     }
                 }
+                ConfirmAction::SelectPolicy { path, policy } => {
+                    apply_policy_choice(&mut state, &path, policy);
+                    false
+                }
+                ConfirmAction::ResolveOverwrite { apply_all } => {
+                    apply_conflict_choice(&mut state, ConflictChoice::Overwrite, apply_all);
+                    false
+                }
+                ConfirmAction::ExecuteOverwrite => {
+                    state.overwrite_confirmed = true;
+                    run_execute = true;
+                    false
+                }
             }
         };
         sync_settings_text(app, &self.state.borrow());
+        if run_execute {
+            self.execute(app);
+            return;
+        }
         self.refresh(app);
         if spawned || stats_spawned {
             self.start_timer(app);
@@ -3440,6 +3585,16 @@ fn spawn_search_index(state: &mut AppState) -> bool {
     let cancel = Arc::new(AtomicBool::new(false));
     let tx = state.tx.clone();
     let paths = state.paths.clone();
+    log_event(
+        state,
+        LogLevel::Info,
+        &format!(
+            "index started: folder={} include_content={} ocr_enabled={}",
+            path.display(),
+            options.include_content,
+            options.ocr_enabled
+        ),
+    );
     state.search_indexing = true;
     state.search_index_key = Some(key.clone());
     state.search_index_cancel = Some(Arc::clone(&cancel));
@@ -3501,6 +3656,11 @@ fn spawn_duplicates(state: &mut AppState) -> bool {
     }
     let key = path_key(&path);
     let cancel = Arc::new(AtomicBool::new(false));
+    log_event(
+        state,
+        LogLevel::Info,
+        &format!("duplicates started: folder={}", path.display()),
+    );
     state.dup_request_id = state.dup_request_id.wrapping_add(1);
     let request_id = state.dup_request_id;
     let tx = state.tx.clone();
@@ -3611,6 +3771,20 @@ fn begin_search(
     let request_id = state.search_request_id;
     let tx = state.tx.clone();
     let paths = state.paths.clone();
+    log_event(
+        state,
+        LogLevel::Debug,
+        &format!(
+            "search started: folder={} mode={:?} match={:?} regex={} case_sensitive={} include_ocr={} limit={}",
+            path.display(),
+            query.mode,
+            query.match_mode,
+            query.regex,
+            query.case_sensitive,
+            query.include_ocr,
+            query.limit
+        ),
+    );
     state.search_running = true;
     state.search_request_key = Some(key.clone());
     state.search_cancel = Some(Arc::clone(&cancel));
@@ -3715,8 +3889,26 @@ fn sync_autostart_state(state: &mut AppState) {
         }
     };
     match autostart::sync_autostart(&state.paths, &state.config, &exe, state.portable) {
-        Ok(_) => state.autostart_error = None,
-        Err(err) => state.autostart_error = Some(err),
+        Ok(desired) => {
+            state.autostart_error = None;
+            log_event(
+                state,
+                LogLevel::Info,
+                &format!(
+                    "autostart synced: logon={} scheduled={}",
+                    desired.logon,
+                    desired.schedules.len()
+                ),
+            );
+        }
+        Err(err) => {
+            log_event(
+                state,
+                LogLevel::Error,
+                &format!("autostart sync failed: {err}"),
+            );
+            state.autostart_error = Some(err);
+        }
     }
 }
 
@@ -3725,9 +3917,19 @@ fn persist(state: &mut AppState) -> bool {
         Ok(()) => {
             state.saved_config = state.config.clone();
             state.settings_save_error = None;
+            log_event(
+                state,
+                LogLevel::Debug,
+                &format!("config saved: folders={}", state.config.folders.len()),
+            );
             true
         }
         Err(err) => {
+            log_event(
+                state,
+                LogLevel::Error,
+                &format!("config save failed: {err}"),
+            );
             let text = format_error(state.language, &err);
             state.settings_save_error = Some(text.clone());
             state.result = Some((text, 3));
@@ -3898,6 +4100,81 @@ fn apply_number_edit(state: &mut AppState, size: bool, text: &str) {
             }
         }
     }
+}
+
+fn apply_policy_choice(state: &mut AppState, path: &Path, policy: ConflictPolicy) {
+    let changed = {
+        let settings = state.config.ensure_folder(path);
+        if settings.conflict_policy != policy {
+            settings.conflict_policy = policy;
+            true
+        } else {
+            false
+        }
+    };
+    if changed {
+        invalidate_plan(state, "sort_policy_changed");
+        if persist(state) {
+            state.settings_saved_note = true;
+            state.settings_save_error = None;
+        }
+        log_event(
+            state,
+            LogLevel::Info,
+            &format!(
+                "conflict policy changed: folder={} policy={:?}",
+                path.display(),
+                policy
+            ),
+        );
+    }
+}
+
+fn apply_conflict_choice(state: &mut AppState, choice: ConflictChoice, apply_to_all: bool) {
+    let Some(plan) = state.plan.clone() else {
+        return;
+    };
+    let mut updated = (*plan).clone();
+    let Some(index) = updated
+        .items
+        .iter()
+        .position(|item| item.resolution == Resolution::Pending)
+    else {
+        return;
+    };
+    match updated.resolve_conflict(index, choice, apply_to_all) {
+        Ok(()) => {
+            let pending = updated.pending_conflicts();
+            state.plan = Some(Arc::new(updated));
+            state.result = None;
+            log_event(
+                state,
+                LogLevel::Info,
+                &format!(
+                    "ask conflict resolved: choice={choice:?} apply_all={apply_to_all} pending={pending}"
+                ),
+            );
+        }
+        Err(err) => {
+            state.plan = Some(Arc::new(updated));
+            let text = format_error(state.language, &err);
+            log_event(
+                state,
+                LogLevel::Warn,
+                &format!("conflict resolution failed: {err}"),
+            );
+            state.result = Some((text, 3));
+        }
+    }
+}
+
+fn log_event(state: &AppState, level: LogLevel, message: &str) {
+    logging::log(
+        &state.paths,
+        &state.config.advanced.log_level,
+        level,
+        message,
+    );
 }
 
 fn invalidate_plan(state: &mut AppState, message_key: &str) {
@@ -4083,6 +4360,9 @@ fn apply_events(state: &mut AppState, events: Vec<WorkerEvent>) {
     for event in events {
         match event {
             WorkerEvent::PlanDone(Ok(plan)) => {
+                let summary = plan.summary();
+                let items = plan.items.len();
+                let folder = plan.parent.clone();
                 state.plan = Some(Arc::new(plan));
                 state.job = None;
                 state.cancel = None;
@@ -4090,6 +4370,19 @@ fn apply_events(state: &mut AppState, events: Vec<WorkerEvent>) {
                 state.progress_total = 0;
                 state.progress_current = None;
                 state.result = None;
+                log_event(
+                    state,
+                    LogLevel::Info,
+                    &format!(
+                        "sort plan ready: folder={} items={} to_move={} conflicts={} pending={} skipped={}",
+                        folder.display(),
+                        items,
+                        summary.to_move,
+                        summary.conflicts_total,
+                        summary.conflicts_pending,
+                        summary.skipped_scan + summary.skipped_plan
+                    ),
+                );
             }
             WorkerEvent::PlanDone(Err(err)) => {
                 state.plan = None;
@@ -4099,6 +4392,11 @@ fn apply_events(state: &mut AppState, events: Vec<WorkerEvent>) {
                 state.progress_total = 0;
                 state.progress_current = None;
                 state.result = Some((format_error(state.language, &err), 3));
+                log_event(
+                    state,
+                    LogLevel::Error,
+                    &format!("sort analyze failed: {err}"),
+                );
             }
             WorkerEvent::Progress(progress) => {
                 state.progress_done = progress.done;
@@ -4106,6 +4404,34 @@ fn apply_events(state: &mut AppState, events: Vec<WorkerEvent>) {
                 state.progress_current = progress.current;
             }
             WorkerEvent::ExecuteDone(Ok(operation)) => {
+                let moved = operation
+                    .items
+                    .iter()
+                    .filter(|item| item.state == ItemState::Moved)
+                    .count();
+                let failed = operation
+                    .items
+                    .iter()
+                    .filter(|item| {
+                        item.state == ItemState::Failed
+                            || item
+                                .attachments
+                                .iter()
+                                .any(|attachment| attachment.state == ItemState::Failed)
+                    })
+                    .count();
+                log_event(
+                    state,
+                    if failed > 0 {
+                        LogLevel::Warn
+                    } else {
+                        LogLevel::Info
+                    },
+                    &format!(
+                        "sort done: op={} status={:?} moved={} failed={}",
+                        operation.id, operation.status, moved, failed
+                    ),
+                );
                 state.plan = None;
                 state.job = None;
                 state.cancel = None;
@@ -4128,8 +4454,27 @@ fn apply_events(state: &mut AppState, events: Vec<WorkerEvent>) {
                 state.progress_total = 0;
                 state.progress_current = None;
                 state.result = Some((format_error(state.language, &err), 3));
+                log_event(
+                    state,
+                    LogLevel::Error,
+                    &format!("sort execute failed: {err}"),
+                );
             }
             WorkerEvent::UndoDone(Ok(operation)) => {
+                log_event(
+                    state,
+                    LogLevel::Info,
+                    &format!(
+                        "undo done: op={} status={:?} restored={}",
+                        operation.id,
+                        operation.status,
+                        operation
+                            .items
+                            .iter()
+                            .filter(|item| item.state == ItemState::Undone)
+                            .count()
+                    ),
+                );
                 state.job = None;
                 state.cancel = None;
                 state.progress_done = 0;
@@ -4149,6 +4494,7 @@ fn apply_events(state: &mut AppState, events: Vec<WorkerEvent>) {
                 state.progress_total = 0;
                 state.progress_current = None;
                 state.journal_result = Some((format_error(state.language, &err), 3));
+                log_event(state, LogLevel::Error, &format!("undo failed: {err}"));
                 reload_journal(state);
                 reset_overview_state(state);
                 reset_search_state(state);
@@ -4159,9 +4505,16 @@ fn apply_events(state: &mut AppState, events: Vec<WorkerEvent>) {
                     state.overview_request_key = None;
                     match result {
                         Ok(tree) => {
+                            let years = tree.years.len();
+                            let items = tree.item_count;
                             state.overview_error = None;
                             state.overview_loaded_key = Some(folder_key);
                             apply_overview_tree(state, tree);
+                            log_event(
+                                state,
+                                LogLevel::Debug,
+                                &format!("overview loaded: years={years} items={items}"),
+                            );
                         }
                         Err(err) => {
                             let s = Strings::load(state.language);
@@ -4171,6 +4524,11 @@ fn apply_events(state: &mut AppState, events: Vec<WorkerEvent>) {
                             state.overview_day = None;
                             state.overview_selected_entry = None;
                             state.overview_error = Some(format_overview_error(&s, &err));
+                            log_event(
+                                state,
+                                LogLevel::Warn,
+                                &format!("overview scan failed: {err}"),
+                            );
                         }
                     }
                 }
@@ -4191,6 +4549,11 @@ fn apply_events(state: &mut AppState, events: Vec<WorkerEvent>) {
                             state.search_stats_key = None;
                             state.search_error =
                                 Some(s.format("search_index_error", &[("msg", &err.to_string())]));
+                            log_event(
+                                state,
+                                LogLevel::Warn,
+                                &format!("search stats failed: {err}"),
+                            );
                         }
                     }
                 }
@@ -4216,6 +4579,25 @@ fn apply_events(state: &mut AppState, events: Vec<WorkerEvent>) {
                     let s = Strings::load(state.language);
                     match result {
                         Ok((report, stats)) => {
+                            log_event(
+                                state,
+                                if report.errors > 0 || report.cancelled {
+                                    LogLevel::Warn
+                                } else {
+                                    LogLevel::Info
+                                },
+                                &format!(
+                                    "index done: files={} changed={} extracted={} unchanged={} removed={} errors={} cancelled={} ocr_timed_out={}",
+                                    report.total_files,
+                                    report.added_or_updated,
+                                    report.extracted,
+                                    report.unchanged,
+                                    report.removed,
+                                    report.errors,
+                                    report.cancelled,
+                                    report.ocr_timed_out
+                                ),
+                            );
                             state.search_stats = Some(stats);
                             state.search_stats_key = Some(folder_key);
                             state.search_stats_loading = false;
@@ -4228,6 +4610,7 @@ fn apply_events(state: &mut AppState, events: Vec<WorkerEvent>) {
                             }
                         }
                         Err(err) => {
+                            log_event(state, LogLevel::Error, &format!("index failed: {err}"));
                             state.search_error =
                                 Some(s.format("search_index_error", &[("msg", &err.to_string())]));
                         }
@@ -4264,6 +4647,16 @@ fn apply_events(state: &mut AppState, events: Vec<WorkerEvent>) {
                 let s = Strings::load(state.language);
                 match result {
                     Ok(SearchOutcome::Done { results, stats }) => {
+                        // Never log the query text — only counts and options.
+                        log_event(
+                            state,
+                            LogLevel::Debug,
+                            &format!(
+                                "search done: matches={} returned={}",
+                                results.total_matches,
+                                results.hits.len()
+                            ),
+                        );
                         state.search_stats = Some(stats);
                         state.search_stats_key = Some(folder_key);
                         state.search_stats_loading = false;
@@ -4274,6 +4667,7 @@ fn apply_events(state: &mut AppState, events: Vec<WorkerEvent>) {
                         state.search_results = Some(results);
                     }
                     Ok(SearchOutcome::IndexEmpty { stats }) => {
+                        log_event(state, LogLevel::Debug, "search skipped: the index is empty");
                         state.search_stats = Some(stats);
                         state.search_stats_key = Some(folder_key);
                         state.search_stats_loading = false;
@@ -4285,6 +4679,7 @@ fn apply_events(state: &mut AppState, events: Vec<WorkerEvent>) {
                         state.search_last_click = None;
                     }
                     Err(CoreError::Cancelled) => {
+                        log_event(state, LogLevel::Info, "search cancelled");
                         state.search_result = Some((s.text("search_cancelled"), 2));
                         if let Some(results) = state.search_results.as_ref() {
                             state.search_display_limit =
@@ -4294,6 +4689,7 @@ fn apply_events(state: &mut AppState, events: Vec<WorkerEvent>) {
                         }
                     }
                     Err(err) => {
+                        log_event(state, LogLevel::Warn, &format!("search failed: {err}"));
                         state.search_error = Some(format_search_core_error(&s, &err));
                         state.search_results = None;
                         state.search_has_run = false;
@@ -4333,6 +4729,23 @@ fn apply_events(state: &mut AppState, events: Vec<WorkerEvent>) {
                 let s = Strings::load(state.language);
                 match result {
                     Ok(report) => {
+                        log_event(
+                            state,
+                            if report.errors > 0 || report.cancelled {
+                                LogLevel::Warn
+                            } else {
+                                LogLevel::Info
+                            },
+                            &format!(
+                                "duplicates done: groups={} duplicate_files={} hashed={} empty={} errors={} cancelled={}",
+                                report.groups.len(),
+                                report.duplicate_files(),
+                                report.hashed_files,
+                                report.empty_files,
+                                report.errors,
+                                report.cancelled
+                            ),
+                        );
                         state.dup_error = None;
                         let (text, kind) = format_duplicate_report(&s, &report);
                         state.dup_result = Some((text, kind));
@@ -4342,6 +4755,7 @@ fn apply_events(state: &mut AppState, events: Vec<WorkerEvent>) {
                         state.dup_display_limit = SEARCH_UI_PAGE;
                     }
                     Err(err) => {
+                        log_event(state, LogLevel::Error, &format!("duplicates failed: {err}"));
                         state.dup_report = None;
                         state.dup_has_run = false;
                         state.dup_display_limit = SEARCH_UI_PAGE;
@@ -4699,6 +5113,18 @@ fn refresh_all(app: &AppWindow, state: &AppState) {
     app.set_policy_index(policy_index(selected_policy));
     app.set_folder_status(SharedString::from(status_text));
     app.set_folder_status_kind(status_kind);
+    let admin_warning_text = if guard_ok {
+        let home = user_home_dir();
+        state
+            .selected
+            .as_ref()
+            .filter(|path| is_outside_profile(path, home.as_deref()))
+            .map(|_| s.text("admin_rights_warning"))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    app.set_admin_warning_text(SharedString::from(admin_warning_text));
 
     let plan_view = state
         .plan
@@ -5527,6 +5953,20 @@ fn refresh_all(app: &AppWindow, state: &AppState) {
     app.set_settings_data_dir_text(SharedString::from(
         state.paths.root.to_string_lossy().into_owned(),
     ));
+    app.set_settings_log_level_index(match state.config.advanced.log_level.as_str() {
+        "error" => 0,
+        "warn" => 1,
+        "info" => 2,
+        _ => 3,
+    });
+    let log_path = state
+        .paths
+        .logs_dir()
+        .join(sorter_core::logging::LOG_FILE_NAME);
+    app.set_settings_log_hint_text(SharedString::from(s.format(
+        "settings_log_hint",
+        &[("path", &log_path.to_string_lossy())],
+    )));
 
     // ----- Journal tab --------------------------------------------------
     let filter_paths = journal_filter_paths(&state.operations);

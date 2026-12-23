@@ -274,6 +274,17 @@ pub fn apply_language(app: &AppWindow, language: Language) {
     app.set_t_settings_data_dir(s.get("settings_data_dir").into());
     app.set_t_settings_data_hint(s.get("settings_data_hint").into());
     app.set_t_settings_about(s.get("settings_about").into());
+    app.set_t_settings_logging(s.get("settings_logging").into());
+    app.set_t_settings_log_level(s.get("settings_log_level").into());
+    app.set_log_level_items(model(
+        &s,
+        &[
+            "settings_log_error",
+            "settings_log_warn",
+            "settings_log_info",
+            "settings_log_debug",
+        ],
+    ));
     app.set_settings_about_text(
         s.format(
             "settings_about_text",

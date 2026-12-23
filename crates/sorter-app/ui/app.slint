@@ -464,6 +464,9 @@ export component AppWindow inherits Window {
     in property <string> t-settings-data-hint;
     in property <string> t-settings-about;
     in property <string> settings-about-text;
+    in property <string> t-settings-logging;
+    in property <string> t-settings-log-level;
+    in property <[string]> log-level-items;
 
     // Journal tab i18n
     in property <string> t-journal-folder;
@@ -507,6 +510,7 @@ export component AppWindow inherits Window {
     in property <int> result-kind;
     in property <bool> has-path-warning: false;
     in property <string> path-warning-text;
+    in property <string> admin-warning-text;
     in property <bool> has-pending-conflict;
     in property <string> conflict-source;
     in property <string> conflict-target;
@@ -643,6 +647,8 @@ export component AppWindow inherits Window {
     in property <int> settings-status-kind: 0;
     in property <int> settings-language-index: 0;
     in property <string> settings-data-dir-text;
+    in property <int> settings-log-level-index: 2;
+    in property <string> settings-log-hint-text;
 
     // Journal state
     in property <[JournalRow]> journal-rows;
@@ -747,6 +753,7 @@ export component AppWindow inherits Window {
     callback settings-reset();
     callback settings-remove-requested();
     callback language-selected(int);
+    callback log-level-selected(int);
 
     callback journal-filter-selected(int);
     callback journal-refresh();
@@ -1025,6 +1032,13 @@ export component AppWindow inherits Window {
                                     root.policy-selected(idx);
                                 }
                             }
+                        }
+
+                        if root.admin-warning-text != "" : Text {
+                            text: root.admin-warning-text;
+                            color: #B45309;
+                            font-size: 12px;
+                            wrap: word-wrap;
                         }
 
                         // Result banner
@@ -3179,6 +3193,22 @@ export component AppWindow inherits Window {
 
                                     Rectangle { height: 1px; background: #E5E7EB; }
 
+                                    Text { text: root.t-settings-logging; color: #1B1F27; font-size: 16px; font-weight: 600; }
+                                    Text { text: root.t-settings-log-level; color: #5D6675; font-size: 13px; }
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        alignment: start;
+                                        for l[i] in root.log-level-items : OptionButton {
+                                            label: l;
+                                            width: 150px;
+                                            selected: root.settings-log-level-index == i;
+                                            clicked => { root.log-level-selected(i); }
+                                        }
+                                    }
+                                    Text { text: root.settings-log-hint-text; color: #5D6675; font-size: 12px; wrap: word-wrap; }
+
+                                    Rectangle { height: 1px; background: #E5E7EB; }
+
                                     Text { text: root.t-settings-data; color: #1B1F27; font-size: 16px; font-weight: 600; }
                                     Text { text: root.t-settings-data-dir; color: #5D6675; font-size: 13px; }
                                     Text { text: root.settings-data-dir-text; color: #1B1F27; font-size: 13px; wrap: word-wrap; }
@@ -3223,6 +3253,13 @@ export component AppWindow inherits Window {
                                         color: root.settings-guard-kind == 1 ? #15803D : (root.settings-guard-kind == 2 ? #B45309 : #B91C1C);
                                         font-size: 13px;
                                         font-weight: 600;
+                                        wrap: word-wrap;
+                                    }
+
+                                    if root.admin-warning-text != "" : Text {
+                                        text: root.admin-warning-text;
+                                        color: #B45309;
+                                        font-size: 12px;
                                         wrap: word-wrap;
                                     }
 

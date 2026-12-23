@@ -11,6 +11,7 @@ mod i18n;
 mod journal_view;
 mod ocr_view;
 mod overview_view;
+mod safety_view;
 mod search_view;
 mod settings_form;
 mod shell;

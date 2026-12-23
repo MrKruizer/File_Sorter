@@ -11,6 +11,7 @@ pub mod error;
 pub mod execute;
 pub mod fsutil;
 pub mod journal;
+pub mod logging;
 pub mod overview;
 pub mod path_guard;
 pub mod paths;
