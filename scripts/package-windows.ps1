@@ -12,6 +12,10 @@ Optional parameters:
   -NoZip            skip the portable zip
   -IsccPath <path>  explicit path to ISCC.exe (Inno Setup 6)
 
+If dist\ocr\tesseract.exe exists (built by scripts\package-ocr.ps1), the whole
+OCR package is included in the portable zip as ocr\ and the installer gets an
+optional OCR component (selected by default in the full setup type).
+
 The script writes only to dist\ (ignored by git). It does not touch PATH,
 autostart registry entries or user data.
 #>
@@ -114,6 +118,17 @@ $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 # The empty marker enables portable mode (<exe_dir>\sorter-data) without the --portable flag.
 New-Item -ItemType File -Force -Path (Join-Path $stage 'sorter.portable') | Out-Null
 
+$ocrSource = Join-Path $dist 'ocr'
+$haveOcr = Test-Path -LiteralPath (Join-Path $ocrSource 'tesseract.exe')
+if ($haveOcr) {
+    $stageOcr = Join-Path $stage 'ocr'
+    New-Item -ItemType Directory -Force -Path $stageOcr | Out-Null
+    Copy-Item -Path (Join-Path $ocrSource '*') -Destination $stageOcr -Recurse
+    Write-Host "Included OCR package: $ocrSource"
+} else {
+    Write-Host 'OCR package not found in dist\ocr; building without bundled OCR (run scripts\package-ocr.ps1 to include it).'
+}
+
 Write-Host "Portable directory: $stage"
 $created = @()
 
@@ -151,6 +166,7 @@ if (-not $NoInstaller) {
         "/DArchMode=x64compatible",
         $iss
     )
+    if ($haveOcr) { $isccArgs = @("/DHaveOcr=1") + $isccArgs }
     if (Test-Path -LiteralPath $setupPath) { Remove-Item -LiteralPath $setupPath -Force }
     & $iscc @isccArgs
     if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }

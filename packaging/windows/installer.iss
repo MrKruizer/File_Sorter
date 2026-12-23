@@ -66,14 +66,28 @@ SetupLogging=yes
 Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
+#ifdef HaveOcr
+[CustomMessages]
+english.OcrComponent=OCR (Tesseract 5.4.0, rus + eng, ~30 MB)
+russian.OcrComponent=OCR (Tesseract 5.4.0, rus + eng, ~30 МБ)
+#endif
+
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+
+#ifdef HaveOcr
+[Components]
+Name: "ocr"; Description: "{cm:OcrComponent}"; Types: full; Flags: checkablealone
+#endif
 
 [Files]
 Source: "{#SourceDir}\sorter.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\README.txt"; DestDir: "{app}"; Flags: ignoreversion
+#ifdef HaveOcr
+Source: "{#SourceDir}\ocr\*"; DestDir: "{app}\ocr"; Flags: ignoreversion recursesubdirs createallsubdirs; Components: ocr
+#endif
 
 [Icons]
 Name: "{autoprograms}\Sorter"; Filename: "{app}\sorter.exe"

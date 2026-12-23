@@ -30,6 +30,15 @@ sorter.exe --autosort [--trigger logon | --schedule daily@HH:MM] [--portable]
 запускает безопасную сортировку без окна (конфликты «Спрашивать»
 пропускаются); итоги пишутся в logs/autosort.log.
 
+OCR (Tesseract, опционально)
+----------------------------
+В portable-архиве рядом с sorter.exe лежит папка ocr с Tesseract 5.4.0
+(языки eng и rus); установщик ставит её как отдельный компонент OCR в
+<каталог установки>\ocr. Sorter сначала ищет <exe_dir>\ocr\tesseract.exe,
+затем установленный в системе Tesseract. PATH и реестр не изменяются.
+Лицензии и источники — в ocr\NOTICE.txt и ocr\licenses\. Совместимость
+самого OCR-пакета с реальной Windows 7 не проверялась (см. STATUS).
+
 Лицензия и сторонние компоненты
 -------------------------------
 Sorter распространяется под GPL-3.0-only (см. LICENSE). Сторонние

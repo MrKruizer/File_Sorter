@@ -205,6 +205,17 @@ $readme = $template.Replace('@VERSION@', $version).Replace("`r`n", "`n").Replace
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 [IO.File]::WriteAllText((Join-Path $stage 'README.txt'), $readme, $utf8NoBom)
 New-Item -ItemType File -Force -Path (Join-Path $stage 'sorter.portable') | Out-Null
+
+$ocrSource = Join-Path $dist 'ocr'
+$haveOcr = Test-Path -LiteralPath (Join-Path $ocrSource 'tesseract.exe')
+if ($haveOcr) {
+    $stageOcr = Join-Path $stage 'ocr'
+    New-Item -ItemType Directory -Force -Path $stageOcr | Out-Null
+    Copy-Item -Path (Join-Path $ocrSource '*') -Destination $stageOcr -Recurse
+    Write-Host "Included OCR package: $ocrSource"
+} else {
+    Write-Host 'OCR package not found in dist\ocr; building Win7 package without bundled OCR (run scripts\package-ocr.ps1 to include it).'
+}
 Write-Host "Win7 portable directory: $stage"
 
 $created = @()
@@ -240,6 +251,7 @@ if (-not $NoInstaller) {
         "/DArchMode=x64compatible",
         $iss
     )
+    if ($haveOcr) { $isccArgs = @("/DHaveOcr=1") + $isccArgs }
     if (Test-Path -LiteralPath $setupPath) { Remove-Item -LiteralPath $setupPath -Force }
     & $iscc @isccArgs
     if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }

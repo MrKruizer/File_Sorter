@@ -89,9 +89,10 @@ impl OcrTool {
 
     /// Probes the local Tesseract installation.
     ///
-    /// Looks for `tesseract` (`tesseract.exe` on Windows) in `PATH`, then in
-    /// the standard Windows installation directories. Never panics and never
-    /// runs a shell.
+    /// Looks for a bundled Tesseract in `<exe_dir>/ocr` first, then for
+    /// `tesseract` (`tesseract.exe` on Windows) in `PATH`, then in the
+    /// standard Windows installation directories. Never panics and never runs
+    /// a shell.
     pub fn detect() -> OcrAvailability {
         let mut last_error: Option<String> = None;
         let mut language_error: Option<String> = None;
@@ -289,6 +290,37 @@ fn parse_requested_languages(requested: &str) -> Vec<String> {
 }
 
 fn candidate_programs() -> Vec<PathBuf> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(Path::to_path_buf));
+    let path_entries: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|value| std::env::split_paths(&value).collect())
+        .unwrap_or_default();
+    let mut extra_roots: Vec<PathBuf> = Vec::new();
+    #[cfg(windows)]
+    {
+        for variable in ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"] {
+            if let Some(base) = std::env::var_os(variable) {
+                extra_roots.push(PathBuf::from(base).join("Tesseract-OCR"));
+            }
+        }
+        extra_roots.push(PathBuf::from(r"C:\Program Files\Tesseract-OCR"));
+        extra_roots.push(PathBuf::from(r"C:\Program Files (x86)\Tesseract-OCR"));
+    }
+    candidate_programs_from(exe_dir.as_deref(), &path_entries, &extra_roots)
+}
+
+/// Builds the ordered list of existing Tesseract executables.
+///
+/// Order: bundled `<exe_dir>/ocr/tesseract(.exe)`, then `PATH` entries, then
+/// platform fallback directories (Program Files on Windows). The pure helper
+/// takes its inputs explicitly so the order and deduplication can be tested
+/// without changing process-wide environment variables.
+fn candidate_programs_from(
+    exe_dir: Option<&Path>,
+    path_entries: &[PathBuf],
+    extra_roots: &[PathBuf],
+) -> Vec<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     let mut push = |path: PathBuf| {
         if path.is_file() && !candidates.iter().any(|existing| existing == &path) {
@@ -296,37 +328,30 @@ fn candidate_programs() -> Vec<PathBuf> {
         }
     };
 
-    if let Some(path_value) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_value) {
-            #[cfg(windows)]
-            {
-                push(dir.join("tesseract.exe"));
-                push(dir.join("tesseract"));
-            }
-            #[cfg(not(windows))]
-            {
-                push(dir.join("tesseract"));
-            }
+    if let Some(exe_dir) = exe_dir {
+        #[cfg(windows)]
+        push(exe_dir.join("ocr").join("tesseract.exe"));
+        #[cfg(not(windows))]
+        push(exe_dir.join("ocr").join("tesseract"));
+    }
+
+    for dir in path_entries {
+        #[cfg(windows)]
+        {
+            push(dir.join("tesseract.exe"));
+            push(dir.join("tesseract"));
+        }
+        #[cfg(not(windows))]
+        {
+            push(dir.join("tesseract"));
         }
     }
 
-    #[cfg(windows)]
-    {
-        for variable in ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"] {
-            if let Some(base) = std::env::var_os(variable) {
-                push(
-                    PathBuf::from(base)
-                        .join("Tesseract-OCR")
-                        .join("tesseract.exe"),
-                );
-            }
-        }
-        push(PathBuf::from(
-            r"C:\Program Files\Tesseract-OCR\tesseract.exe",
-        ));
-        push(PathBuf::from(
-            r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe",
-        ));
+    for root in extra_roots {
+        #[cfg(windows)]
+        push(root.join("tesseract.exe"));
+        #[cfg(not(windows))]
+        push(root.join("tesseract"));
     }
 
     candidates
@@ -487,6 +512,66 @@ mod tests {
             cmd.arg("5");
             cmd
         }
+    }
+
+    fn ocr_binary_name() -> &'static str {
+        if cfg!(windows) {
+            "tesseract.exe"
+        } else {
+            "tesseract"
+        }
+    }
+
+    #[test]
+    fn bundled_ocr_candidate_is_checked_before_path_and_program_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let app_dir = dir.path().join("app");
+        let bundled_dir = app_dir.join("ocr");
+        let path_dir = dir.path().join("path-dir");
+        let program_files_ocr = dir.path().join("program-files").join("Tesseract-OCR");
+        for directory in [&bundled_dir, &path_dir, &program_files_ocr] {
+            std::fs::create_dir_all(directory).expect("create test dir");
+        }
+        let binary = ocr_binary_name();
+        std::fs::write(bundled_dir.join(binary), b"").expect("write bundled");
+        std::fs::write(path_dir.join(binary), b"").expect("write PATH");
+        std::fs::write(program_files_ocr.join(binary), b"").expect("write pf");
+
+        // Put the bundled directory also into PATH to verify deduplication.
+        let path_entries = [path_dir.clone(), bundled_dir.clone()];
+        let extra_roots = [program_files_ocr.clone()];
+        let candidates = candidate_programs_from(Some(&app_dir), &path_entries, &extra_roots);
+        assert_eq!(
+            candidates,
+            vec![
+                bundled_dir.join(binary),
+                path_dir.join(binary),
+                program_files_ocr.join(binary),
+            ]
+        );
+    }
+
+    #[test]
+    fn missing_bundled_ocr_falls_back_to_path_and_program_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let app_dir = dir.path().join("app");
+        std::fs::create_dir_all(&app_dir).expect("create app dir");
+        let path_dir = dir.path().join("path-dir");
+        let program_files_ocr = dir.path().join("program-files").join("Tesseract-OCR");
+        for directory in [&path_dir, &program_files_ocr] {
+            std::fs::create_dir_all(directory).expect("create test dir");
+        }
+        let binary = ocr_binary_name();
+        std::fs::write(path_dir.join(binary), b"").expect("write PATH");
+        std::fs::write(program_files_ocr.join(binary), b"").expect("write pf");
+
+        let path_entries = [path_dir.clone()];
+        let extra_roots = [program_files_ocr.clone()];
+        assert_eq!(
+            candidate_programs_from(Some(&app_dir), &path_entries, &extra_roots),
+            vec![path_dir.join(binary), program_files_ocr.join(binary)]
+        );
+        assert!(candidate_programs_from(None, &[], &[]).is_empty());
     }
 
     #[test]

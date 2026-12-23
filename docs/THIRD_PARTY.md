@@ -26,4 +26,20 @@ Sorter распространяется под **GPL-3.0-only** (см. [LICENSE]
 
 ## Внешние программы (не входят в сборку)
 
-- **Tesseract OCR 5.x** (© Tesseract OCR contributors, Apache-2.0; зависит от Leptonica, BSD-2-Clause) — **необязательная** внешняя программа для OCR (T-014). В текущих артефактах T-017 Tesseract не входит в дистрибутив: приложение только ищет уже установленный локальный `tesseract` (PATH или стандартные каталоги Windows) и запускает его для распознавания фото. Без Tesseract OCR-опции отключены с пояснением; на работу поиска и сортировки это не влияет. Опциональный OCR-пакет для установщика/portable — отдельная задача T-030.
+- **Tesseract OCR 5.x** (© Tesseract OCR contributors, Apache-2.0; зависит от Leptonica, BSD-2-Clause) — **необязательная** внешняя программа для OCR (T-014). Sorter сначала ищет встроенный пакет `<exe_dir>/ocr/tesseract.exe` (Unix — `<exe_dir>/ocr/tesseract`), затем уже установленный локальный `tesseract` (PATH или стандартные каталоги Windows). Без Tesseract OCR-опции отключены с пояснением; на работу поиска и сортировки это не влияет.
+
+## Необязательный OCR-пакет (T-030)
+
+В дистрибутивы T-030 входит отделяемый OCR-пакет для Windows x64 (устанавливается компонентом `ocr` в `<install_dir>\ocr` или лежит в `ocr/` рядом с portable `sorter.exe`; отдельный zip — `Sorter-OCR-5.4.0-windows-x64.zip`). Состав: stripped `tesseract.exe` 5.4.0.20240606 + 26 DLL рекурсивных зависимостей + `tessdata_fast` `eng`/`rus` + 26 файлов лицензий + `NOTICE.txt` + `README.txt` + `manifest.json` (57 файлов, ~30,9 МБ; zip ~12,7 МБ). `PATH` и реестр не изменяются; удаление папки `ocr`/деинсталляция удаляет пакет.
+
+Сторонние компоненты пакета (подробный перечень с файлами, версиями и ссылками на исходники — в `ocr/NOTICE.txt` внутри пакета и в `packaging/ocr/NOTICE.txt` репозитория):
+
+- **Tesseract OCR 5.4.0.20240606** (`tesseract.exe`, `libtesseract-5.dll`) — Apache-2.0; `tessdata_fast` (`eng.traineddata`, `rus.traineddata`) — Apache-2.0 (SHA-256 совпадают с официальными файлами `tesseract-ocr/tessdata_fast`).
+- **Leptonica 1.84.1** (`libleptonica-6.dll`) — BSD-2-Clause.
+- **libarchive 3.7.4** — BSD-2-Clause; **libbz2 1.0.8** — bzip2 license; **libdeflate** — MIT; **Expat** — MIT; **giflib 5.2.1** — MIT; **libwebp 1.4.0** (`libwebp`, `libwebpmux`, `libsharpyuv`) — BSD-3-Clause; **libtiff 4.6.0** — libtiff license; **libpng 1.6.43** — PNG Reference Library License v2; **libjpeg-turbo 3.0.1** — IJG/BSD-3/zlib; **OpenJPEG 2.5.2** — BSD-2-Clause; **LERC** — Apache-2.0; **Zstandard 1.5.6** — BSD-3-Clause; **zlib 1.3.x** — zlib license; **LZ4 1.9.4** — BSD-2-Clause; **XZ Utils liblzma 5.6.2** — 0BSD; **libb2** — CC0-1.0.
+- **OpenSSL 3.3.1** (`libcrypto-3-x64.dll`) — Apache-2.0.
+- **MinGW-w64 runtime:** `libgcc_s_seh-1.dll`, `libstdc++-6.dll` — GPL-3.0-or-later WITH GCC Runtime Library Exception 3.1; `libwinpthread-1.dll` — MIT.
+- **JBIG-KIT 2.1** (`libjbig-0.dll`) — GPL-2.0-or-later; **GNU libiconv 1.17** (`libiconv-2.dll`) — LGPL-2.1-or-later. Исходники доступны по ссылкам в `ocr/NOTICE.txt`.
+- Модификация: у всех 27 PE-файлов удалены debug-секции (`strip --strip-debug`, GNU Binutils 2.28); исполняемый код не изменялся. SHA-256 исходных файлов Tesseract зафиксированы в `packaging/ocr/source.sha256`, итоговых файлов — в `ocr/manifest.json`.
+
+Linux-пакеты `.deb` не включают Windows-пакет и используют `Recommends: tesseract-ocr, tesseract-ocr-rus, tesseract-ocr-eng`.
