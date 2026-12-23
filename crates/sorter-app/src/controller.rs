@@ -9,10 +9,12 @@ use std::time::{Duration, Instant};
 
 use chrono::Local;
 use slint::{ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel, Weak};
+use sorter_core::autosort::parse_daily_schedule;
 use sorter_core::classify::FileType;
 use sorter_core::config::{
-    all_filter_group_ids, load_config, normalize_group_list, save_config, AppConfig, ConfigNotice,
-    ConflictPolicy, DateSource, FolderLanguage, FolderSettings, UiLanguage,
+    all_filter_group_ids, load_config, normalize_group_list, save_config, AppConfig,
+    AutosortTrigger, ConfigNotice, ConflictPolicy, DateSource, FolderLanguage, FolderSettings,
+    UiLanguage,
 };
 use sorter_core::error::CoreError;
 use sorter_core::execute::{execute_plan, ExecProgress};
@@ -36,6 +38,7 @@ use sorter_core::search::query::{
 };
 use sorter_core::undo::{program_files_operations, undo_block_reason, undo_operation};
 
+use crate::autostart;
 use crate::duplicates_view::{
     build_duplicate_rows, duplicate_file_at, duplicate_selected_index, format_duplicate_report,
     format_duplicate_summary, write_report_file,
@@ -137,6 +140,7 @@ struct SettingsErrors {
     exclude: Option<String>,
     max_size: Option<String>,
     max_text: Option<String>,
+    autosort_schedule: Option<String>,
 }
 
 enum ConfirmAction {
@@ -155,6 +159,7 @@ enum SearchFilterField {
 
 struct AppState {
     paths: DataPaths,
+    portable: bool,
     guard: PathGuard,
     config: AppConfig,
     saved_config: AppConfig,
@@ -176,6 +181,7 @@ struct AppState {
     settings_dirty_since: Option<Instant>,
     settings_saved_note: bool,
     settings_save_error: Option<String>,
+    autostart_error: Option<String>,
     lang_mismatch: bool,
     // Modal confirmation (undo, remove folder)
     confirm: Option<ConfirmAction>,
@@ -334,6 +340,7 @@ impl Controller {
         let ocr_availability = OcrTool::detect();
         let mut state = AppState {
             paths,
+            portable,
             guard,
             config,
             saved_config,
@@ -354,6 +361,7 @@ impl Controller {
             settings_dirty_since: None,
             settings_saved_note: false,
             settings_save_error: None,
+            autostart_error: None,
             lang_mismatch: false,
             confirm: None,
             journal,
@@ -958,6 +966,30 @@ impl Controller {
         app.on_settings_include_ocr_toggled(move || {
             if let Some(app) = weak.upgrade() {
                 ctrl.settings_include_ocr_toggled(&app);
+            }
+        });
+
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        app.on_settings_autosort_toggled(move || {
+            if let Some(app) = weak.upgrade() {
+                ctrl.settings_autosort_toggled(&app);
+            }
+        });
+
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        app.on_settings_autosort_trigger_selected(move |index| {
+            if let Some(app) = weak.upgrade() {
+                ctrl.settings_autosort_trigger_selected(&app, index);
+            }
+        });
+
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        app.on_settings_autosort_schedule_changed(move |text| {
+            if let Some(app) = weak.upgrade() {
+                ctrl.settings_autosort_schedule_changed(&app, text.as_str());
             }
         });
 
@@ -2488,6 +2520,133 @@ impl Controller {
         self.refresh(app);
     }
 
+    fn settings_autosort_toggled(&self, app: &AppWindow) {
+        let should_sync = {
+            let mut state = self.state.borrow_mut();
+            if state.job.is_some() {
+                return;
+            }
+            let Some(path) = state.selected.clone() else {
+                return;
+            };
+            {
+                let settings = state.config.ensure_folder(&path);
+                settings.autosort.enabled = !settings.autosort.enabled;
+            }
+            let ok = persist(&mut state);
+            state.settings_saved_note = ok;
+            ok
+        };
+        if should_sync {
+            self.sync_autostart_now(app);
+        } else {
+            self.refresh(app);
+        }
+    }
+
+    fn settings_autosort_trigger_selected(&self, app: &AppWindow, index: i32) {
+        let should_sync = {
+            let mut state = self.state.borrow_mut();
+            if state.job.is_some() {
+                return;
+            }
+            let Some(path) = state.selected.clone() else {
+                return;
+            };
+            let trigger = if index == 1 {
+                AutosortTrigger::Schedule
+            } else {
+                AutosortTrigger::Logon
+            };
+            let changed = {
+                let settings = state.config.ensure_folder(&path);
+                if settings.autosort.trigger != trigger {
+                    settings.autosort.trigger = trigger;
+                    true
+                } else {
+                    false
+                }
+            };
+            if !changed {
+                false
+            } else {
+                let ok = persist(&mut state);
+                if ok {
+                    state.settings_saved_note = true;
+                    state
+                        .config
+                        .folder(&path)
+                        .map(|settings| settings.autosort.enabled)
+                        .unwrap_or(false)
+                } else {
+                    false
+                }
+            }
+        };
+        if should_sync {
+            self.sync_autostart_now(app);
+        } else {
+            self.refresh(app);
+        }
+    }
+
+    fn settings_autosort_schedule_changed(&self, app: &AppWindow, text: &str) {
+        let should_sync = {
+            let mut state = self.state.borrow_mut();
+            if state.job.is_some() {
+                return;
+            }
+            let Some(path) = state.selected.clone() else {
+                return;
+            };
+            if parse_daily_schedule(text).is_none() {
+                let s = Strings::load(state.language);
+                state.settings_errors.autosort_schedule = Some(s.text("settings_schedule_error"));
+                false
+            } else {
+                state.settings_errors.autosort_schedule = None;
+                let trimmed = text.trim().to_owned();
+                let changed = {
+                    let settings = state.config.ensure_folder(&path);
+                    if settings.autosort.schedule != trimmed {
+                        settings.autosort.schedule = trimmed;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if !changed {
+                    false
+                } else {
+                    let ok = persist(&mut state);
+                    if ok {
+                        state.settings_saved_note = true;
+                        state
+                            .config
+                            .folder(&path)
+                            .map(|settings| settings.autosort.enabled)
+                            .unwrap_or(false)
+                    } else {
+                        false
+                    }
+                }
+            }
+        };
+        if should_sync {
+            self.sync_autostart_now(app);
+        } else {
+            self.refresh(app);
+        }
+    }
+
+    fn sync_autostart_now(&self, app: &AppWindow) {
+        {
+            let mut state = self.state.borrow_mut();
+            sync_autostart_state(&mut state);
+        }
+        self.refresh(app);
+    }
+
     fn settings_number_changed(&self, app: &AppWindow, size: bool, text: &str) {
         let needs_timer = {
             let mut state = self.state.borrow_mut();
@@ -2553,6 +2712,9 @@ impl Controller {
             invalidate_plan(&mut state, "sort_settings_changed");
             let ok = persist(&mut state);
             state.settings_saved_note = ok;
+            if ok {
+                sync_autostart_state(&mut state);
+            }
             update_lang_mismatch(&mut state);
         }
         sync_settings_text(app, &self.state.borrow());
@@ -2708,7 +2870,12 @@ impl Controller {
                     state.settings_save_error = None;
                     state.journal_result = None;
                     update_lang_mismatch(&mut state);
-                    persist(&mut state);
+                    let saved = persist(&mut state);
+                    if saved {
+                        // Removing the last autosort-enabled folder must also
+                        // remove its OS logon/timer/task entries.
+                        sync_autostart_state(&mut state);
+                    }
                     reset_overview_state(&mut state);
                     reset_search_state(&mut state);
                     // The index contains extracted text: do not keep it after
@@ -3537,6 +3704,22 @@ fn format_overview_error(s: &Strings, err: &CoreError) -> String {
     }
 }
 
+/// Synchronizes per-user OS autostart entries with the in-memory config.
+/// Errors are stored for display in Settings; file operations are unaffected.
+fn sync_autostart_state(state: &mut AppState) {
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(err) => {
+            state.autostart_error = Some(format!("executable path: {err}"));
+            return;
+        }
+    };
+    match autostart::sync_autostart(&state.paths, &state.config, &exe, state.portable) {
+        Ok(_) => state.autostart_error = None,
+        Err(err) => state.autostart_error = Some(err),
+    }
+}
+
 fn persist(state: &mut AppState) -> bool {
     match save_config(&state.paths.config_file(), &state.config) {
         Ok(()) => {
@@ -3756,11 +3939,15 @@ fn sync_settings_text(app: &AppWindow, state: &AppState) {
             settings.search.max_file_size_mb.to_string(),
         ));
         app.set_settings_max_text_text(SharedString::from(settings.search.max_text_kb.to_string()));
+        app.set_settings_autosort_schedule_text(SharedString::from(
+            settings.autosort.schedule.clone(),
+        ));
     } else {
         app.set_settings_include_text(SharedString::default());
         app.set_settings_exclude_text(SharedString::default());
         app.set_settings_max_size_text(SharedString::default());
         app.set_settings_max_text_text(SharedString::default());
+        app.set_settings_autosort_schedule_text(SharedString::from("daily@03:00"));
     }
 }
 
@@ -5235,6 +5422,37 @@ fn refresh_all(app: &AppWindow, state: &AppState) {
         app.set_settings_ocr_ready(settings.search.index_content && ocr_usable);
         app.set_settings_ocr_status(SharedString::from(ocr_status));
         app.set_settings_ocr_status_kind(ocr_status_kind);
+        app.set_settings_autosort_enabled(settings.autosort.enabled);
+        app.set_settings_autosort_trigger_index(match settings.autosort.trigger {
+            AutosortTrigger::Logon => 0,
+            AutosortTrigger::Schedule => 1,
+        });
+        let (autosort_status, autosort_status_kind) = if let Some(err) = &state.autostart_error {
+            (s.format("settings_autosort_error", &[("msg", err)]), 3)
+        } else if settings.autosort.enabled {
+            let mode = match settings.autosort.trigger {
+                AutosortTrigger::Logon => s.text("settings_autosort_mode_logon"),
+                AutosortTrigger::Schedule => s.format(
+                    "settings_autosort_mode_schedule",
+                    &[("schedule", &settings.autosort.schedule)],
+                ),
+            };
+            (
+                s.format("settings_autosort_status_on", &[("mode", &mode)]),
+                1,
+            )
+        } else {
+            (s.text("settings_autosort_status_off"), 0)
+        };
+        app.set_settings_autosort_status(SharedString::from(autosort_status));
+        app.set_settings_autosort_status_kind(autosort_status_kind);
+        app.set_settings_autosort_schedule_error(SharedString::from(
+            state
+                .settings_errors
+                .autosort_schedule
+                .clone()
+                .unwrap_or_default(),
+        ));
         app.set_settings_folder_lang_index(folder_lang_index(settings.folder_language));
         app.set_settings_lang_mismatch(state.lang_mismatch);
         let [inc0, inc1, inc2, inc3] = build_group_chip_rows(&settings, &settings.include_groups);
@@ -5285,6 +5503,11 @@ fn refresh_all(app: &AppWindow, state: &AppState) {
         app.set_settings_ocr_ready(false);
         app.set_settings_ocr_status(SharedString::default());
         app.set_settings_ocr_status_kind(0);
+        app.set_settings_autosort_enabled(false);
+        app.set_settings_autosort_trigger_index(0);
+        app.set_settings_autosort_status(SharedString::default());
+        app.set_settings_autosort_status_kind(0);
+        app.set_settings_autosort_schedule_error(SharedString::default());
         let empty = || ModelRc::new(VecModel::from(Vec::<FilterGroupChip>::new()));
         app.set_include_group_row0(empty());
         app.set_include_group_row1(empty());

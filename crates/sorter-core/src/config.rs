@@ -453,6 +453,11 @@ impl AppConfig {
                     "folder {key}: search.ocr_languages must be 1..=64 chars"
                 )));
             }
+            if crate::autosort::parse_daily_schedule(&folder.autosort.schedule).is_none() {
+                return Err(CoreError::Config(format!(
+                    "folder {key}: autosort.schedule must be daily@HH:MM"
+                )));
+            }
             if folder.include_globs.len() > 100 || folder.exclude_globs.len() > 100 {
                 return Err(CoreError::Config(format!(
                     "folder {key}: too many glob patterns (max 100 each)"
@@ -911,6 +916,19 @@ mod tests {
         let folder = config.ensure_folder(Path::new("D:/Downloads"));
         folder.exclude_globs.push(String::new());
         assert!(config.validate().is_err());
+
+        let mut config = valid_config();
+        {
+            let folder = config.ensure_folder(Path::new("D:/Downloads"));
+            assert!(!folder.autosort.enabled, "autosort is off by default");
+            folder.autosort.schedule = "daily@24:00".to_owned();
+        }
+        assert!(config.validate().is_err());
+        config
+            .ensure_folder(Path::new("D:/Downloads"))
+            .autosort
+            .schedule = "daily@03:00".to_owned();
+        assert!(config.validate().is_ok());
     }
 
     #[test]

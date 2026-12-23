@@ -250,6 +250,12 @@ pub fn apply_language(app: &AppWindow, language: Language) {
     app.set_t_settings_max_text(s.get("settings_max_text").into());
     app.set_t_settings_ocr(s.get("settings_ocr").into());
     app.set_t_settings_include_ocr(s.get("settings_include_ocr").into());
+    app.set_t_settings_autosort(s.get("settings_autosort").into());
+    app.set_t_settings_autosort_enabled(s.get("settings_autosort_enabled").into());
+    app.set_t_settings_autosort_logon(s.get("settings_autosort_logon").into());
+    app.set_t_settings_autosort_schedule(s.get("settings_autosort_schedule").into());
+    app.set_t_settings_autosort_schedule_label(s.get("settings_autosort_schedule_label").into());
+    app.set_t_settings_autosort_hint(s.get("settings_autosort_hint").into());
     app.set_t_settings_folder_lang(s.get("settings_folder_lang").into());
     app.set_folder_lang_items(model(
         &s,

@@ -3,6 +3,7 @@
 //! This crate contains all file-system, configuration, planning, journal,
 //! search and undo logic. It must stay independent from any GUI toolkit.
 
+pub mod autosort;
 pub mod classify;
 pub mod config;
 pub mod date_source;

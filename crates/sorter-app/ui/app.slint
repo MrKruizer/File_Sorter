@@ -442,6 +442,12 @@ export component AppWindow inherits Window {
     in property <string> t-settings-max-text;
     in property <string> t-settings-ocr;
     in property <string> t-settings-include-ocr;
+    in property <string> t-settings-autosort;
+    in property <string> t-settings-autosort-enabled;
+    in property <string> t-settings-autosort-logon;
+    in property <string> t-settings-autosort-schedule;
+    in property <string> t-settings-autosort-schedule-label;
+    in property <string> t-settings-autosort-hint;
     in property <string> t-settings-folder-lang;
     in property <[string]> folder-lang-items;
     in property <string> t-settings-lang-mismatch;
@@ -621,6 +627,12 @@ export component AppWindow inherits Window {
     in property <bool> settings-ocr-ready: false;
     in property <string> settings-ocr-status;
     in property <int> settings-ocr-status-kind: 0;
+    in property <bool> settings-autosort-enabled: false;
+    in property <int> settings-autosort-trigger-index: 0;
+    in property <string> settings-autosort-status;
+    in property <int> settings-autosort-status-kind: 0;
+    in-out property <string> settings-autosort-schedule-text: "daily@03:00";
+    in property <string> settings-autosort-schedule-error;
     in-out property <string> settings-max-size-text: "";
     in-out property <string> settings-max-text-text: "";
     in property <string> settings-max-size-error;
@@ -726,6 +738,9 @@ export component AppWindow inherits Window {
     callback settings-index-content-toggled();
     callback settings-ocr-toggled();
     callback settings-include-ocr-toggled();
+    callback settings-autosort-toggled();
+    callback settings-autosort-trigger-selected(int);
+    callback settings-autosort-schedule-changed(string);
     callback settings-max-size-changed(string);
     callback settings-max-text-changed(string);
     callback settings-folder-lang-selected(int);
@@ -3505,6 +3520,66 @@ export component AppWindow inherits Window {
                                         text: root.settings-ocr-status;
                                         color: root.settings-ocr-status-kind == 2 ? #B45309 : #5D6675;
                                         font-size: 12px;
+                                        wrap: word-wrap;
+                                    }
+
+                                    Rectangle { height: 1px; background: #E5E7EB; }
+
+                                    // Autostart and scheduled headless sorting (T-016)
+                                    Text { text: root.t-settings-autosort; color: #1B1F27; font-size: 13px; font-weight: 600; }
+                                    CheckRow {
+                                        label: root.t-settings-autosort-enabled;
+                                        checked: root.settings-autosort-enabled;
+                                        active: !root.busy;
+                                        toggled => { root.settings-autosort-toggled(); }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        alignment: start;
+                                        OptionButton {
+                                            label: root.t-settings-autosort-logon;
+                                            width: 150px;
+                                            selected: root.settings-autosort-trigger-index == 0;
+                                            active: !root.busy;
+                                            clicked => { root.settings-autosort-trigger-selected(0); }
+                                        }
+                                        OptionButton {
+                                            label: root.t-settings-autosort-schedule;
+                                            width: 170px;
+                                            selected: root.settings-autosort-trigger-index == 1;
+                                            active: !root.busy;
+                                            clicked => { root.settings-autosort-trigger-selected(1); }
+                                        }
+                                        Text {
+                                            text: root.t-settings-autosort-schedule-label;
+                                            color: #5D6675;
+                                            font-size: 12px;
+                                            vertical-alignment: center;
+                                        }
+                                        TextField {
+                                            width: 150px;
+                                            active: !root.busy && root.settings-autosort-trigger-index == 1;
+                                            text <=> root.settings-autosort-schedule-text;
+                                            edited(t) => { root.settings-autosort-schedule-changed(t); }
+                                        }
+                                    }
+                                    if root.settings-autosort-schedule-error != "" : Text {
+                                        text: root.settings-autosort-schedule-error;
+                                        color: #B91C1C;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                    }
+                                    Text {
+                                        text: root.t-settings-autosort-hint;
+                                        color: #5D6675;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                    }
+                                    if root.settings-autosort-status != "" : Text {
+                                        text: root.settings-autosort-status;
+                                        color: root.settings-autosort-status-kind == 3 ? #B91C1C : (root.settings-autosort-status-kind == 1 ? #15803D : #5D6675);
+                                        font-size: 12px;
+                                        font-weight: 600;
                                         wrap: word-wrap;
                                     }
 
