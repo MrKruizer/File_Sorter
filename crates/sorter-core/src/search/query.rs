@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use chrono::{Local, NaiveDate, TimeZone};
 use regex::{Regex, RegexBuilder};
 use rusqlite::types::Value;
-use rusqlite::{params_from_iter, Connection};
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 
 use crate::classify::FileType;
 use crate::error::CoreError;
@@ -46,7 +46,7 @@ pub struct SearchQuery {
     pub match_mode: MatchMode,
     pub regex: bool,
     pub case_sensitive: bool,
-    /// Also search `ocr_text` (reserved for T-014; empty until OCR is indexed).
+    /// Also search `ocr_text` recognized for photos (T-014).
     pub include_ocr: bool,
     /// Empty = all types.
     pub kinds: Vec<FileType>,
@@ -146,7 +146,7 @@ struct CandidateRow {
 pub(crate) fn execute_search(
     conn: &Connection,
     root: &Path,
-    options: IndexOptions,
+    options: &IndexOptions,
     query: &SearchQuery,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(SearchProgress),
@@ -275,23 +275,38 @@ pub(crate) fn execute_search(
                 if cancel.load(Ordering::Relaxed) {
                     return Err(CoreError::Cancelled);
                 }
-                let path = rel_path_to_path(root, &row.rel_path);
-                let extracted = extract_text(
-                    &path,
-                    row.kind,
-                    row.size,
-                    options.max_file_size_bytes(),
-                    options.max_text_bytes(),
-                );
+                let text: Option<String> = if row.kind == FileType::Photo {
+                    if query.include_ocr {
+                        let ocr = load_ocr_text(conn, row.id)?;
+                        if ocr.trim().is_empty() {
+                            None
+                        } else {
+                            Some(ocr)
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    let path = rel_path_to_path(root, &row.rel_path);
+                    let extracted = extract_text(
+                        &path,
+                        row.kind,
+                        row.size,
+                        options.max_file_size_bytes(),
+                        options.max_text_bytes(),
+                    );
+                    if extracted.state == ContentState::Ok {
+                        extracted.text
+                    } else {
+                        None
+                    }
+                };
                 progress(SearchProgress {
                     done: position + 1,
                     total,
                     current: row.rel_path.clone(),
                 });
-                if extracted.state != ContentState::Ok {
-                    continue;
-                }
-                let Some(text) = extracted.text.as_deref() else {
+                let Some(text) = text.as_deref() else {
                     continue;
                 };
                 let ranges = if let Some(regex) = regex.as_ref() {
@@ -475,6 +490,17 @@ fn local_day_start(date: NaiveDate) -> Option<i64> {
         .from_local_datetime(&naive)
         .earliest()
         .map(|datetime| datetime.timestamp())
+}
+
+fn load_ocr_text(conn: &Connection, id: i64) -> Result<String, CoreError> {
+    conn.query_row(
+        "SELECT ocr_text FROM files_fts WHERE rowid = ?1",
+        params![id],
+        |row| row.get::<_, String>(0),
+    )
+    .optional()
+    .map(|value| value.unwrap_or_default())
+    .map_err(search_error)
 }
 
 fn load_candidates(
@@ -1101,7 +1127,7 @@ mod tests {
     #[test]
     fn ocr_text_column_is_used_only_when_include_ocr_is_enabled() {
         let fixture = setup();
-        // Simulate OCR text stored by a future OCR pass (T-014).
+        // Simulate OCR text stored by the OCR pass for a regular archive row.
         fixture
             .index
             .connection()
@@ -1111,6 +1137,25 @@ mod tests {
                 [],
             )
             .expect("seed ocr text");
+        // Also seed a photo row with its recognized text (T-014).
+        fixture
+            .index
+            .connection()
+            .execute(
+                "INSERT INTO files (rel_path, name, ext, kind, size, mtime, content_state, indexed_at) \
+                 VALUES ('scan.png', 'scan.png', 'png', 'photo', 123, 0, 'ocr_ok', 0)",
+                [],
+            )
+            .expect("seed photo row");
+        fixture
+            .index
+            .connection()
+            .execute(
+                "INSERT INTO files_fts (rowid, name, content, ocr_text) \
+                 SELECT id, name, '', 'scan text recognized' FROM files WHERE name = 'scan.png'",
+                [],
+            )
+            .expect("seed photo ocr text");
 
         let mut query = SearchQuery::new("распознанный");
         query.mode = SearchMode::Content;
@@ -1125,6 +1170,34 @@ mod tests {
         assert!(results.hits[0].matched_content);
         let snippet = results.hits[0].snippet.as_deref().expect("ocr snippet");
         assert!(snippet.contains("распознанный"), "{snippet}");
+
+        // On-the-fly regex/case-sensitive search uses stored OCR text for
+        // photos only when include_ocr is enabled.
+        let mut query = SearchQuery::new("scan\\s+text");
+        query.mode = SearchMode::Content;
+        query.regex = true;
+        query.include_ocr = false;
+        assert!(run(&fixture, query).hits.is_empty());
+
+        let mut query = SearchQuery::new("scan\\s+text");
+        query.mode = SearchMode::Content;
+        query.regex = true;
+        query.include_ocr = true;
+        let results = run(&fixture, query);
+        assert_eq!(names(&results), vec!["scan.png"]);
+        assert_eq!(results.hits[0].content_state, "ocr_ok");
+        let snippet = results.hits[0]
+            .snippet
+            .as_deref()
+            .expect("ocr regex snippet");
+        assert!(snippet.contains("scan text"), "{snippet}");
+
+        let mut query = SearchQuery::new("scan text");
+        query.mode = SearchMode::Content;
+        query.case_sensitive = true;
+        query.include_ocr = true;
+        let results = run(&fixture, query);
+        assert_eq!(names(&results), vec!["scan.png"]);
     }
 
     #[test]

@@ -390,7 +390,6 @@ export component AppWindow inherits Window {
     in property <string> t-search-size-from-placeholder;
     in property <string> t-search-size-to-placeholder;
     in property <string> t-search-ocr;
-    in property <string> t-search-ocr-soon;
     in property <string> t-search-slow-hint;
     in property <string> t-search-no-folders;
     in property <string> t-search-go-sort;
@@ -424,7 +423,7 @@ export component AppWindow inherits Window {
     in property <string> t-settings-max-size;
     in property <string> t-settings-max-text;
     in property <string> t-settings-ocr;
-    in property <string> t-settings-ocr-soon;
+    in property <string> t-settings-include-ocr;
     in property <string> t-settings-folder-lang;
     in property <[string]> folder-lang-items;
     in property <string> t-settings-lang-mismatch;
@@ -554,6 +553,10 @@ export component AppWindow inherits Window {
     in-out property <string> search-max-size-text: "";
     in property <[SearchRow]> search-rows;
     in property <int> search-selected-index: -1;
+    in property <bool> search-include-ocr: false;
+    in property <bool> search-ocr-ready: false;
+    in property <string> search-ocr-hint;
+    in property <int> search-ocr-hint-kind: 0;
 
     // Settings state
     in property <int> settings-folder-count: 0;
@@ -579,6 +582,11 @@ export component AppWindow inherits Window {
     in property <string> settings-include-error;
     in property <string> settings-exclude-error;
     in property <bool> settings-index-content: true;
+    in property <bool> settings-ocr-enabled: false;
+    in property <bool> settings-include-ocr: true;
+    in property <bool> settings-ocr-ready: false;
+    in property <string> settings-ocr-status;
+    in property <int> settings-ocr-status-kind: 0;
     in-out property <string> settings-max-size-text: "";
     in-out property <string> settings-max-text-text: "";
     in property <string> settings-max-size-error;
@@ -651,6 +659,7 @@ export component AppWindow inherits Window {
     callback search-match-selected(int);
     callback search-regex-toggled();
     callback search-case-toggled();
+    callback search-ocr-toggled();
     callback search-type-selected(int);
     callback search-extensions-changed(string);
     callback search-date-from-changed(string);
@@ -672,6 +681,8 @@ export component AppWindow inherits Window {
     callback settings-group-toggled(bool, string);
     callback settings-groups-set(bool, bool);
     callback settings-index-content-toggled();
+    callback settings-ocr-toggled();
+    callback settings-include-ocr-toggled();
     callback settings-max-size-changed(string);
     callback settings-max-text-changed(string);
     callback settings-folder-lang-selected(int);
@@ -2345,7 +2356,7 @@ export component AppWindow inherits Window {
                             }
                         }
 
-                        // OCR placeholder + slow search hint
+                        // OCR option + slow search hint
                         HorizontalLayout {
                             horizontal-stretch: 1;
                             spacing: 10px;
@@ -2353,13 +2364,16 @@ export component AppWindow inherits Window {
                             CheckRow {
                                 label: root.t-search-ocr;
                                 width: 170px;
-                                checked: false;
-                                active: false;
+                                checked: root.search-include-ocr;
+                                active: root.search-ocr-ready && root.search-input-enabled;
+                                toggled => {
+                                    root.search-ocr-toggled();
+                                }
                             }
 
                             Text {
-                                text: root.t-search-ocr-soon;
-                                color: #9AA3B2;
+                                text: root.search-ocr-hint;
+                                color: root.search-ocr-hint-kind == 2 ? #B45309 : #5D6675;
                                 font-size: 12px;
                                 horizontal-stretch: 1;
                                 vertical-alignment: center;
@@ -3128,10 +3142,26 @@ export component AppWindow inherits Window {
                                     }
                                     CheckRow {
                                         label: root.t-settings-ocr;
-                                        checked: false;
-                                        active: false;
+                                        checked: root.settings-ocr-enabled;
+                                        active: root.settings-ocr-ready && !root.busy;
+                                        toggled => {
+                                            root.settings-ocr-toggled();
+                                        }
                                     }
-                                    Text { text: root.t-settings-ocr-soon; color: #5D6675; font-size: 12px; wrap: word-wrap; }
+                                    CheckRow {
+                                        label: root.t-settings-include-ocr;
+                                        checked: root.settings-include-ocr;
+                                        active: root.settings-ocr-ready && root.settings-ocr-enabled && !root.busy;
+                                        toggled => {
+                                            root.settings-include-ocr-toggled();
+                                        }
+                                    }
+                                    Text {
+                                        text: root.settings-ocr-status;
+                                        color: root.settings-ocr-status-kind == 2 ? #B45309 : #5D6675;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                    }
 
                                     Rectangle { height: 1px; background: #E5E7EB; }
 

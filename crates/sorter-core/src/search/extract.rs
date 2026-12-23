@@ -39,9 +39,11 @@ pub enum ContentState {
     Binary,
     /// Extraction failed (parser error, I/O error, panic).
     Error,
-    /// OCR text was produced (T-014, reserved).
+    /// OCR text was produced (T-014).
     OcrOk,
-    /// OCR failed (T-014, reserved).
+    /// OCR ran successfully but recognized no text (T-014).
+    OcrEmpty,
+    /// OCR failed or Tesseract was unavailable (T-014).
     OcrError,
 }
 
@@ -55,6 +57,7 @@ impl ContentState {
             Self::Binary => "binary",
             Self::Error => "error",
             Self::OcrOk => "ocr_ok",
+            Self::OcrEmpty => "ocr_empty",
             Self::OcrError => "ocr_error",
         }
     }
@@ -68,6 +71,7 @@ impl ContentState {
             "binary" => Self::Binary,
             "error" => Self::Error,
             "ocr_ok" => Self::OcrOk,
+            "ocr_empty" => Self::OcrEmpty,
             "ocr_error" => Self::OcrError,
             _ => return None,
         })

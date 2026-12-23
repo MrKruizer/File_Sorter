@@ -20,6 +20,7 @@ use crate::paths::{is_case_insensitive_fs, normalize_path, path_key, DataPaths};
 use super::extract::{
     extension_of, extract_text, ContentState, DEFAULT_MAX_FILE_SIZE_MB, DEFAULT_MAX_TEXT_KB,
 };
+use super::ocr::{OcrAvailability, OcrOutcome, OcrTool, OCR_PASS_LIMIT_SECS};
 use super::query::{execute_search, SearchProgress, SearchQuery, SearchResults};
 
 pub const SEARCH_SCHEMA_VERSION: &str = "1";
@@ -28,7 +29,7 @@ pub const SEARCH_INDEXER_VERSION: &str = "1";
 const BATCH_SIZE: usize = 100;
 
 /// Options controlling what is stored in the index.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexOptions {
     /// Extract and index file contents (`FolderSettings::search.index_content`).
     pub include_content: bool,
@@ -36,6 +37,10 @@ pub struct IndexOptions {
     pub max_file_size_mb: u64,
     /// Maximum extracted text per file in kilobytes (`max_text_kb`).
     pub max_text_kb: usize,
+    /// Run local Tesseract OCR for photo files (`FolderSettings::search.ocr_enabled`).
+    pub ocr_enabled: bool,
+    /// Tesseract languages, for example `rus+eng` (`FolderSettings::search.ocr_languages`).
+    pub ocr_languages: String,
 }
 
 impl Default for IndexOptions {
@@ -44,6 +49,8 @@ impl Default for IndexOptions {
             include_content: true,
             max_file_size_mb: DEFAULT_MAX_FILE_SIZE_MB,
             max_text_kb: DEFAULT_MAX_TEXT_KB,
+            ocr_enabled: false,
+            ocr_languages: "rus+eng".to_owned(),
         }
     }
 }
@@ -78,6 +85,8 @@ pub struct IndexReport {
     pub removed: usize,
     pub errors: usize,
     pub cancelled: bool,
+    /// The OCR pass hit its hard time limit (10 minutes by default).
+    pub ocr_timed_out: bool,
     pub elapsed_ms: u128,
 }
 
@@ -131,6 +140,7 @@ struct PendingUpdate {
     content_state: String,
     content_error: Option<String>,
     fts_content: String,
+    fts_ocr: String,
     indexed_at: i64,
 }
 
@@ -198,7 +208,7 @@ impl SearchIndex {
 
     /// Options used for the last indexing run (loaded from meta on open).
     pub fn options(&self) -> IndexOptions {
-        self.options
+        self.options.clone()
     }
 
     /// Read-only access to the underlying connection (tests / diagnostics).
@@ -216,7 +226,25 @@ impl SearchIndex {
         &mut self,
         options: &IndexOptions,
         cancel: &AtomicBool,
+        progress: F,
+    ) -> Result<IndexReport, CoreError>
+    where
+        F: FnMut(IndexProgress),
+    {
+        self.reindex_impl(
+            options,
+            cancel,
+            progress,
+            Duration::from_secs(OCR_PASS_LIMIT_SECS),
+        )
+    }
+
+    fn reindex_impl<F>(
+        &mut self,
+        options: &IndexOptions,
+        cancel: &AtomicBool,
         mut progress: F,
+        ocr_time_limit: Duration,
     ) -> Result<IndexReport, CoreError>
     where
         F: FnMut(IndexProgress),
@@ -239,9 +267,40 @@ impl SearchIndex {
         // content indexing off) still reopens with the right mode.
         if !self.has_options {
             store_options(&self.conn, options)?;
-            self.options = *options;
+            self.options = options.clone();
             self.has_options = true;
         }
+
+        // Detect Tesseract once per run; OCR is only used for photos when
+        // content indexing is enabled.
+        let mut ocr_tool: Option<OcrTool> = None;
+        let mut ocr_languages: Vec<String> = Vec::new();
+        let mut ocr_unavailable: Option<String> = None;
+        if options.include_content && options.ocr_enabled {
+            match OcrTool::detect() {
+                OcrAvailability::Available(tool) => {
+                    let usable = tool.usable_languages(&options.ocr_languages);
+                    if usable.is_empty() {
+                        ocr_unavailable = Some(format!(
+                            "no requested OCR languages available (requested: {}; available: {})",
+                            options.ocr_languages,
+                            if tool.languages().is_empty() {
+                                "none".to_owned()
+                            } else {
+                                tool.languages().join(", ")
+                            }
+                        ));
+                    } else {
+                        ocr_languages = usable;
+                        ocr_tool = Some(tool);
+                    }
+                }
+                unavailable => {
+                    ocr_unavailable = unavailable.unavailable_message();
+                }
+            }
+        }
+        let mut ocr_deadline: Option<Instant> = None;
 
         let mut report = IndexReport {
             total_files: files.len(),
@@ -277,32 +336,112 @@ impl SearchIndex {
                         state,
                         None,
                         String::new(),
+                        String::new(),
                         unix_now(),
                     ));
                     report.added_or_updated += 1;
                 }
                 UpdateAction::Extract => {
-                    let extracted = extract_text(
-                        &file.path,
-                        file.kind,
-                        file.size,
-                        max_file_size_bytes,
-                        max_text_bytes,
-                    );
-                    report.extracted += 1;
-                    if extracted.state == ContentState::Error {
-                        report.errors += 1;
+                    let use_ocr = file.kind == FileType::Photo
+                        && options.include_content
+                        && options.ocr_enabled;
+                    if use_ocr {
+                        let deadline =
+                            *ocr_deadline.get_or_insert_with(|| Instant::now() + ocr_time_limit);
+                        if Instant::now() >= deadline {
+                            report.cancelled = true;
+                            report.ocr_timed_out = true;
+                            break;
+                        }
+                        let outcome = match &ocr_tool {
+                            Some(tool) => tool.recognize(
+                                &file.path,
+                                &ocr_languages,
+                                max_text_bytes,
+                                cancel,
+                                Some(deadline),
+                            ),
+                            None => OcrOutcome::Failed(
+                                ocr_unavailable
+                                    .clone()
+                                    .unwrap_or_else(|| "OCR is unavailable".to_owned()),
+                            ),
+                        };
+                        match outcome {
+                            OcrOutcome::Text(text) => {
+                                report.extracted += 1;
+                                updates.push(build_update(
+                                    row,
+                                    file,
+                                    ContentState::OcrOk,
+                                    None,
+                                    String::new(),
+                                    text,
+                                    unix_now(),
+                                ));
+                                report.added_or_updated += 1;
+                            }
+                            OcrOutcome::Empty => {
+                                report.extracted += 1;
+                                updates.push(build_update(
+                                    row,
+                                    file,
+                                    ContentState::OcrEmpty,
+                                    None,
+                                    String::new(),
+                                    String::new(),
+                                    unix_now(),
+                                ));
+                                report.added_or_updated += 1;
+                            }
+                            OcrOutcome::Failed(message) => {
+                                report.extracted += 1;
+                                report.errors += 1;
+                                updates.push(build_update(
+                                    row,
+                                    file,
+                                    ContentState::OcrError,
+                                    Some(message),
+                                    String::new(),
+                                    String::new(),
+                                    unix_now(),
+                                ));
+                                report.added_or_updated += 1;
+                            }
+                            OcrOutcome::Cancelled => {
+                                report.cancelled = true;
+                                break;
+                            }
+                            OcrOutcome::TimedOut => {
+                                report.cancelled = true;
+                                report.ocr_timed_out = true;
+                                break;
+                            }
+                        }
+                    } else {
+                        let extracted = extract_text(
+                            &file.path,
+                            file.kind,
+                            file.size,
+                            max_file_size_bytes,
+                            max_text_bytes,
+                        );
+                        report.extracted += 1;
+                        if extracted.state == ContentState::Error {
+                            report.errors += 1;
+                        }
+                        let text = extracted.text.unwrap_or_default();
+                        updates.push(build_update(
+                            row,
+                            file,
+                            extracted.state,
+                            extracted.error,
+                            text,
+                            String::new(),
+                            unix_now(),
+                        ));
+                        report.added_or_updated += 1;
                     }
-                    let text = extracted.text.unwrap_or_default();
-                    updates.push(build_update(
-                        row,
-                        file,
-                        extracted.state,
-                        extracted.error,
-                        text,
-                        unix_now(),
-                    ));
-                    report.added_or_updated += 1;
                 }
             }
             if updates.len() >= BATCH_SIZE {
@@ -316,8 +455,9 @@ impl SearchIndex {
         }
         apply_updates(&mut self.conn, &mut updates)?;
 
-        // Missing rows may only be removed after a complete scan: both a
-        // cancellation and unreadable directories make the seen set partial.
+        // Missing rows may only be removed after a complete scan: a
+        // cancellation, unreadable directories and an OCR timeout all make
+        // the seen set partial.
         let complete = !report.cancelled && scan_errors == 0;
         if complete {
             let missing: Vec<&ExistingRow> = existing
@@ -330,7 +470,7 @@ impl SearchIndex {
             // Keep the previous options on an incomplete run so that a retry
             // still detects changed limits and finishes re-extraction.
             store_options(&self.conn, options)?;
-            self.options = *options;
+            self.options = options.clone();
             set_meta(&self.conn, "last_indexed_at", &unix_now().to_string())
                 .map_err(search_error)?;
         }
@@ -349,7 +489,7 @@ impl SearchIndex {
         execute_search(
             &self.conn,
             &self.root,
-            self.options,
+            &self.options,
             query,
             cancel,
             progress,
@@ -481,19 +621,66 @@ fn decide_action(
         return UpdateAction::SetState(ContentState::Disabled);
     }
 
+    if file.kind == FileType::Photo {
+        return decide_photo_action(
+            row,
+            same_meta,
+            file,
+            options,
+            max_file_size_bytes,
+            reextract_for_text_limit,
+        );
+    }
+
     if !same_meta {
         return UpdateAction::Extract;
     }
     match ContentState::parse(&row.content_state) {
         Some(ContentState::Disabled) => UpdateAction::Extract,
         Some(ContentState::TooBig) if file.size <= max_file_size_bytes => UpdateAction::Extract,
-        Some(ContentState::Ok) | Some(ContentState::OcrOk) if file.size > max_file_size_bytes => {
+        Some(ContentState::Ok) if file.size > max_file_size_bytes => {
             UpdateAction::SetState(ContentState::TooBig)
         }
-        Some(ContentState::Ok) | Some(ContentState::OcrOk) if reextract_for_text_limit => {
-            UpdateAction::Extract
-        }
+        Some(ContentState::Ok) if reextract_for_text_limit => UpdateAction::Extract,
         _ => UpdateAction::Unchanged,
+    }
+}
+
+fn decide_photo_action(
+    row: &ExistingRow,
+    same_meta: bool,
+    file: &ScannedFile,
+    options: &IndexOptions,
+    max_file_size_bytes: u64,
+    reextract_for_text_limit: bool,
+) -> UpdateAction {
+    if !options.ocr_enabled {
+        // With OCR disabled photos carry no indexed text; clear OCR from
+        // earlier runs so that old recognized text is no longer searchable.
+        return if same_meta && row.content_state == ContentState::Skipped.as_str() {
+            UpdateAction::Unchanged
+        } else {
+            UpdateAction::SetState(ContentState::Skipped)
+        };
+    }
+    if file.size > max_file_size_bytes {
+        return if same_meta && row.content_state == ContentState::TooBig.as_str() {
+            UpdateAction::Unchanged
+        } else {
+            UpdateAction::SetState(ContentState::TooBig)
+        };
+    }
+    if !same_meta {
+        return UpdateAction::Extract;
+    }
+    match ContentState::parse(&row.content_state) {
+        Some(ContentState::OcrOk) | Some(ContentState::OcrEmpty) if !reextract_for_text_limit => {
+            UpdateAction::Unchanged
+        }
+        // OcrError is retried on the next update (for example after fixing
+        // Tesseract or a transient failure); any other state means OCR has
+        // not run for this photo yet.
+        _ => UpdateAction::Extract,
     }
 }
 
@@ -503,6 +690,7 @@ fn build_update(
     state: ContentState,
     error: Option<String>,
     fts_content: String,
+    fts_ocr: String,
     indexed_at: i64,
 ) -> PendingUpdate {
     PendingUpdate {
@@ -517,6 +705,7 @@ fn build_update(
         content_state: state.as_str().to_owned(),
         content_error: error,
         fts_content,
+        fts_ocr,
         indexed_at,
     }
 }
@@ -574,8 +763,8 @@ fn apply_updates(conn: &mut Connection, updates: &mut Vec<PendingUpdate>) -> Res
             }
         };
         tx.execute(
-            "INSERT INTO files_fts (rowid, name, content, ocr_text) VALUES (?1, ?2, ?3, '')",
-            params![id, update.name, update.fts_content],
+            "INSERT INTO files_fts (rowid, name, content, ocr_text) VALUES (?1, ?2, ?3, ?4)",
+            params![id, update.name, update.fts_content, update.fts_ocr],
         )
         .map_err(search_error)?;
     }
@@ -936,6 +1125,14 @@ fn load_options(conn: &Connection) -> Result<(IndexOptions, bool), CoreError> {
             options.max_text_kb = parsed;
         }
     }
+    if let Some(value) = get_meta(conn, "ocr_enabled").map_err(search_error)? {
+        options.ocr_enabled = value != "0";
+    }
+    if let Some(value) = get_meta(conn, "ocr_languages").map_err(search_error)? {
+        if !value.trim().is_empty() {
+            options.ocr_languages = value;
+        }
+    }
     Ok((options, has_options))
 }
 
@@ -953,6 +1150,13 @@ fn store_options(conn: &Connection, options: &IndexOptions) -> Result<(), CoreEr
     )
     .map_err(search_error)?;
     set_meta(conn, "max_text_kb", &options.max_text_kb.to_string()).map_err(search_error)?;
+    set_meta(
+        conn,
+        "ocr_enabled",
+        if options.ocr_enabled { "1" } else { "0" },
+    )
+    .map_err(search_error)?;
+    set_meta(conn, "ocr_languages", &options.ocr_languages).map_err(search_error)?;
     Ok(())
 }
 
@@ -1098,6 +1302,7 @@ mod tests {
             include_content: true,
             max_file_size_mb: 1,
             max_text_kb: 256,
+            ..IndexOptions::default()
         };
         let mut index = open(&data, &root);
         let report = index
@@ -1117,7 +1322,7 @@ mod tests {
         // Content indexing disabled: content is cleared, names still searchable.
         let disabled = IndexOptions {
             include_content: false,
-            ..options
+            ..options.clone()
         };
         let report = index
             .reindex(&disabled, &AtomicBool::new(false), |_| {})
@@ -1144,7 +1349,7 @@ mod tests {
         // Raising the limit extracts the big file without re-extracting small.
         let raised = IndexOptions {
             max_file_size_mb: 2,
-            ..options
+            ..options.clone()
         };
         let report = index
             .reindex(&raised, &AtomicBool::new(false), |_| {})
@@ -1385,6 +1590,7 @@ mod tests {
             include_content: true,
             max_file_size_mb: 20,
             max_text_kb: 1,
+            ..IndexOptions::default()
         };
         let first = index
             .reindex(&small, &AtomicBool::new(false), |_| {})
@@ -1397,7 +1603,7 @@ mod tests {
         // though their size and mtime did not change.
         let larger = IndexOptions {
             max_text_kb: 2,
-            ..small
+            ..small.clone()
         };
         let report = index
             .reindex(&larger, &AtomicBool::new(false), |_| {})
@@ -1421,7 +1627,7 @@ mod tests {
         // the next retry re-extracts truncated files instead of skipping them.
         let even_larger = IndexOptions {
             max_text_kb: 3,
-            ..small
+            ..small.clone()
         };
         let cancel = AtomicBool::new(true);
         let report = index
@@ -1531,6 +1737,167 @@ mod tests {
                 |row| row.get::<_, String>(0)
             )
             .is_ok());
+    }
+
+    #[test]
+    fn ocr_indexes_photo_text_and_can_be_disabled_again() {
+        let availability = OcrTool::detect();
+        let OcrAvailability::Available(tool) = availability else {
+            eprintln!("Tesseract is not available; skipping OCR index test");
+            return;
+        };
+        if tool.usable_languages("rus+eng").is_empty() {
+            eprintln!("Tesseract has neither rus nor eng; skipping OCR index test");
+            return;
+        }
+
+        let base = tempfile::tempdir().expect("tempdir");
+        let data = DataPaths::at(base.path().join("data"));
+        let root = base.path().join("Downloads");
+        fs::create_dir_all(&root).expect("mkdir");
+        write_file(
+            &root.join("2024/01/15/Photos/scan.png"),
+            include_bytes!("testdata/ocr-sample.png"),
+            1_700_000_000,
+        );
+        write_file(&root.join("notes.txt"), b"plain needle text", 1_700_000_001);
+
+        let options = IndexOptions {
+            ocr_enabled: true,
+            ocr_languages: "rus+eng".to_owned(),
+            ..IndexOptions::default()
+        };
+        let mut index = open(&data, &root);
+        let report = index
+            .reindex(&options, &AtomicBool::new(false), |_| {})
+            .expect("reindex with OCR");
+        assert!(!report.cancelled, "{report:?}");
+        assert_eq!(report.errors, 0, "{report:?}");
+        assert_eq!(report.total_files, 2);
+        assert_eq!(report.extracted, 2);
+        assert_eq!(report.added_or_updated, 2);
+        assert_eq!(state_of(&index, "scan.png"), "ocr_ok");
+        assert_eq!(state_of(&index, "notes.txt"), "ok");
+        let stats = index.stats().expect("stats");
+        assert_eq!(stats.files, 2);
+        assert_eq!(stats.with_content, 2);
+        assert_eq!(index.options(), options);
+
+        let run = |index: &SearchIndex, query: &mut SearchQuery| -> Vec<String> {
+            let mut progress = |_| {};
+            index
+                .search(query, &AtomicBool::new(false), &mut progress)
+                .expect("search")
+                .hits
+                .into_iter()
+                .map(|hit| hit.name)
+                .collect()
+        };
+
+        // FTS: OCR text is only searched when include_ocr is enabled.
+        let mut query = SearchQuery::new("SORTER");
+        query.mode = SearchMode::Content;
+        assert!(run(&index, &mut query).is_empty());
+        query.include_ocr = true;
+        assert_eq!(run(&index, &mut query), vec!["scan.png"]);
+
+        let mut progress = |_| {};
+        let results = index
+            .search(&query, &AtomicBool::new(false), &mut progress)
+            .expect("search");
+        let snippet = results.hits[0].snippet.as_deref().expect("snippet");
+        assert!(snippet.to_uppercase().contains("SORTER"), "{snippet}");
+
+        // On-the-fly regex/case-sensitive content search also uses stored OCR text.
+        let mut regex_query = SearchQuery::new("SORTER");
+        regex_query.mode = SearchMode::Content;
+        regex_query.regex = true;
+        assert!(run(&index, &mut regex_query).is_empty());
+        regex_query.include_ocr = true;
+        assert_eq!(run(&index, &mut regex_query), vec!["scan.png"]);
+
+        let mut case_query = SearchQuery::new("SORTER OCR");
+        case_query.mode = SearchMode::Content;
+        case_query.case_sensitive = true;
+        case_query.include_ocr = true;
+        assert_eq!(run(&index, &mut case_query), vec!["scan.png"]);
+
+        // Unchanged files are not OCR'd again.
+        let report = index
+            .reindex(&options, &AtomicBool::new(false), |_| {})
+            .expect("second reindex");
+        assert_eq!(report.extracted, 0);
+        assert_eq!(report.unchanged, 2);
+
+        // Disabling OCR clears the OCR text and the ocr_ok state.
+        let disabled = IndexOptions {
+            ocr_enabled: false,
+            ..options.clone()
+        };
+        let report = index
+            .reindex(&disabled, &AtomicBool::new(false), |_| {})
+            .expect("reindex without OCR");
+        assert_eq!(report.extracted, 0);
+        assert_eq!(report.added_or_updated, 1);
+        assert_eq!(report.unchanged, 1);
+        assert_eq!(state_of(&index, "scan.png"), "skipped");
+        assert_eq!(index.stats().expect("stats").with_content, 1);
+        let mut query = SearchQuery::new("SORTER");
+        query.mode = SearchMode::Content;
+        query.include_ocr = true;
+        assert!(run(&index, &mut query).is_empty());
+
+        // Re-enabling OCR processes only the photo again.
+        let report = index
+            .reindex(&options, &AtomicBool::new(false), |_| {})
+            .expect("reindex with OCR again");
+        assert_eq!(report.extracted, 1);
+        assert_eq!(state_of(&index, "scan.png"), "ocr_ok");
+        assert_eq!(index.stats().expect("stats").with_content, 2);
+    }
+
+    #[test]
+    fn ocr_pass_time_limit_stops_without_updating_current_file() {
+        let base = tempfile::tempdir().expect("tempdir");
+        let data = DataPaths::at(base.path().join("data"));
+        let root = base.path().join("Downloads");
+        fs::create_dir_all(&root).expect("mkdir");
+        write_file(
+            &root.join("2024/01/15/Photos/scan.png"),
+            include_bytes!("testdata/ocr-sample.png"),
+            1_700_000_000,
+        );
+        let options = IndexOptions {
+            ocr_enabled: true,
+            ..IndexOptions::default()
+        };
+        let mut index = open(&data, &root);
+        let report = index
+            .reindex_impl(
+                &options,
+                &AtomicBool::new(false),
+                |_| {},
+                Duration::from_secs(0),
+            )
+            .expect("reindex with expired OCR deadline");
+        assert!(report.cancelled);
+        assert!(report.ocr_timed_out);
+        assert_eq!(report.total_files, 1);
+        assert_eq!(report.added_or_updated, 0);
+        assert_eq!(index.stats().expect("stats").files, 0);
+
+        // A later complete run (without OCR) still indexes the file normally.
+        let disabled = IndexOptions {
+            ocr_enabled: false,
+            ..IndexOptions::default()
+        };
+        let report = index
+            .reindex(&disabled, &AtomicBool::new(false), |_| {})
+            .expect("reindex without OCR");
+        assert_eq!(report.added_or_updated, 1);
+        assert_eq!(report.total_files, 1);
+        assert_eq!(index.stats().expect("stats").files, 1);
+        assert_eq!(state_of(&index, "scan.png"), "skipped");
     }
 
     #[cfg(unix)]

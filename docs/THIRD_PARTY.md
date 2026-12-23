@@ -23,3 +23,7 @@ Sorter распространяется под **GPL-3.0-only** (см. [LICENSE]
 - `quick-xml 0.39.4` (© quick-xml contributors; MIT) и `zip 2.2.2` (© zip-rs contributors; MIT) — чтение DOCX/XLSX/PPTX (с `flate2`, `zopfli`, `crc32fast`, `indexmap` и др. транзитивными крейтами).
 - `pdf-extract 0.7.12` (MIT) с транзитивными `lopdf 0.34.0` (MIT), `adobe-cmap-parser 0.4.1` (MIT), `postscript 0.14.1` (Apache-2.0/MIT), `type1-encoding-parser 0.1.1` (MIT), `pom 1.1.0` (MIT), `euclid 0.20.14` (MIT/Apache-2.0), `rangemap 1.6.0` (MIT/Apache-2.0), `time 0.3.36` (MIT OR Apache-2.0), `md-5 0.10.6` (MIT OR Apache-2.0), `unicode-normalization 0.1.26` (MIT OR Apache-2.0 AND Unicode-3.0) — извлечение текста из PDF.
 - `zopfli 0.8.1` (Apache-2.0), `time 0.3.36` и `rangemap 1.6.0` закреплены в `Cargo.lock` в версиях, совместимых с MSRV ядра 1.77 (для будущей Win7 legacy-сборки). Перед бинарным релизом (T-017) необходимо подготовить полный файл уведомлений (например, через `cargo-about`/`cargo-deny`) и включить его в дистрибутив.
+
+## Внешние программы (не входят в сборку)
+
+- **Tesseract OCR 5.x** (© Tesseract OCR contributors, Apache-2.0; зависит от Leptonica, BSD-2-Clause) — **необязательная** внешняя программа для OCR (T-014). Sorter не распространяет и не загружает Tesseract: приложение только ищет уже установленный локальный `tesseract` (PATH или стандартные каталоги Windows) и запускает его для распознавания фото. Без Tesseract OCR-опции отключены с пояснением; на работу поиска и сортировки это не влияет.

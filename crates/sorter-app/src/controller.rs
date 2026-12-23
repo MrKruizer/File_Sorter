@@ -26,6 +26,7 @@ use sorter_core::scan::{EntryKind, SkipReason};
 use sorter_core::search::index::{
     delete_index, IndexOptions, IndexProgress, IndexReport, IndexStats, SearchIndex,
 };
+use sorter_core::search::ocr::{OcrAvailability, OcrTool};
 use sorter_core::search::query::{
     MatchMode, SearchHit, SearchMode, SearchProgress, SearchQuery, SearchResults,
 };
@@ -37,6 +38,7 @@ use crate::journal_view::{
     format_timestamp, format_undo_result, item_status, legacy_and_path_notice,
     operation_counts_text, operation_title, operation_tone, reason_label, undo_block_label,
 };
+use crate::ocr_view::{format_ocr_status, ocr_tool_ready};
 use crate::overview_view::{chip_label, chip_width, format_modified, is_double_click, tree_label};
 use crate::search_view::{
     format_index_report, format_index_status, hit_segments, parse_date, parse_extensions,
@@ -220,6 +222,8 @@ struct AppState {
     search_form_error: Option<String>,
     search_result: Option<(String, i32)>,
     search_clipboard: Option<arboard::Clipboard>,
+    search_include_ocr: bool,
+    ocr_availability: OcrAvailability,
 }
 
 pub struct Controller {
@@ -295,6 +299,7 @@ impl Controller {
         };
         let (tx, rx) = mpsc::channel();
         let saved_config = config.clone();
+        let ocr_availability = OcrTool::detect();
         let mut state = AppState {
             paths,
             guard,
@@ -375,6 +380,8 @@ impl Controller {
             search_form_error: None,
             search_result: None,
             search_clipboard: None,
+            search_include_ocr: true,
+            ocr_availability,
         };
         reload_journal(&mut state);
         update_lang_mismatch(&mut state);
@@ -654,6 +661,14 @@ impl Controller {
 
         let weak = app.as_weak();
         let ctrl = Rc::clone(self);
+        app.on_search_ocr_toggled(move || {
+            if let Some(app) = weak.upgrade() {
+                ctrl.search_ocr_toggled(&app);
+            }
+        });
+
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
         app.on_search_type_selected(move |index| {
             if let Some(app) = weak.upgrade() {
                 ctrl.search_type_selected(&app, index);
@@ -810,6 +825,22 @@ impl Controller {
         app.on_settings_index_content_toggled(move || {
             if let Some(app) = weak.upgrade() {
                 ctrl.settings_index_content_toggled(&app);
+            }
+        });
+
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        app.on_settings_ocr_toggled(move || {
+            if let Some(app) = weak.upgrade() {
+                ctrl.settings_ocr_toggled(&app);
+            }
+        });
+
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        app.on_settings_include_ocr_toggled(move || {
+            if let Some(app) = weak.upgrade() {
+                ctrl.settings_include_ocr_toggled(&app);
             }
         });
 
@@ -1721,6 +1752,26 @@ impl Controller {
         self.refresh(app);
     }
 
+    fn search_ocr_toggled(&self, app: &AppWindow) {
+        let spawned = {
+            let mut state = self.state.borrow_mut();
+            if state.search_indexing || state.search_running {
+                return;
+            }
+            if !selected_folder_ocr_search_ready(&state) {
+                return;
+            }
+            state.search_include_ocr = !state.search_include_ocr;
+            state.search_form_error = None;
+            state.search_error = None;
+            rerun_search_if_active(&mut state)
+        };
+        if spawned {
+            self.start_timer(app);
+        }
+        self.refresh(app);
+    }
+
     fn search_type_selected(&self, app: &AppWindow, index: i32) {
         let spawned = {
             let mut state = self.state.borrow_mut();
@@ -2044,6 +2095,67 @@ impl Controller {
             if persist(&mut state) {
                 state.settings_saved_note = true;
             }
+        }
+        self.refresh(app);
+    }
+
+    fn settings_ocr_toggled(&self, app: &AppWindow) {
+        {
+            let mut state = self.state.borrow_mut();
+            if state.job.is_some() {
+                return;
+            }
+            let Some(path) = state.selected.clone() else {
+                return;
+            };
+            let settings = state
+                .config
+                .folder(&path)
+                .cloned()
+                .unwrap_or_else(|| FolderSettings::new(&path));
+            if !settings.search.index_content
+                || !ocr_tool_ready(&state.ocr_availability, &settings.search.ocr_languages)
+            {
+                return;
+            }
+            let settings = state.config.ensure_folder(&path);
+            settings.search.ocr_enabled = !settings.search.ocr_enabled;
+            if persist(&mut state) {
+                state.settings_saved_note = true;
+            }
+            // OCR changes invalidate existing search results: clear them so
+            // stale OCR hits are not shown with the new settings.
+            reset_search_state(&mut state);
+        }
+        self.refresh(app);
+    }
+
+    fn settings_include_ocr_toggled(&self, app: &AppWindow) {
+        {
+            let mut state = self.state.borrow_mut();
+            if state.job.is_some() {
+                return;
+            }
+            let Some(path) = state.selected.clone() else {
+                return;
+            };
+            let settings = state
+                .config
+                .folder(&path)
+                .cloned()
+                .unwrap_or_else(|| FolderSettings::new(&path));
+            if !settings.search.index_content
+                || !settings.search.ocr_enabled
+                || !ocr_tool_ready(&state.ocr_availability, &settings.search.ocr_languages)
+            {
+                return;
+            }
+            let settings = state.config.ensure_folder(&path);
+            settings.search.include_ocr_in_content = !settings.search.include_ocr_in_content;
+            if persist(&mut state) {
+                state.settings_saved_note = true;
+            }
+            reset_search_state(&mut state);
         }
         self.refresh(app);
     }
@@ -2673,6 +2785,22 @@ fn reset_search_state(state: &mut AppState) {
     state.search_result = None;
 }
 
+fn folder_ocr_search_ready(state: &AppState, settings: &FolderSettings) -> bool {
+    settings.search.index_content
+        && settings.search.ocr_enabled
+        && settings.search.include_ocr_in_content
+        && ocr_tool_ready(&state.ocr_availability, &settings.search.ocr_languages)
+}
+
+fn selected_folder_ocr_search_ready(state: &AppState) -> bool {
+    let Some(path) = state.selected.as_ref() else {
+        return false;
+    };
+    let defaults = FolderSettings::new(path.as_path());
+    let settings = state.config.folder(path).unwrap_or(&defaults);
+    folder_ocr_search_ready(state, settings)
+}
+
 fn build_search_query(state: &AppState, limit: usize) -> Result<SearchQuery, String> {
     let s = Strings::load(state.language);
     let date_from =
@@ -2699,7 +2827,7 @@ fn build_search_query(state: &AppState, limit: usize) -> Result<SearchQuery, Str
         match_mode: state.search_match_mode,
         regex: state.search_regex,
         case_sensitive: state.search_case_sensitive,
-        include_ocr: false,
+        include_ocr: state.search_include_ocr && selected_folder_ocr_search_ready(state),
         kinds: type_filter_at(state.search_type_index)
             .into_iter()
             .collect(),
@@ -2773,10 +2901,15 @@ fn spawn_search_index(state: &mut AppState) -> bool {
         .folder(&path)
         .cloned()
         .unwrap_or_else(|| FolderSettings::new(&path));
+    let ocr_enabled = settings.search.ocr_enabled
+        && settings.search.index_content
+        && ocr_tool_ready(&state.ocr_availability, &settings.search.ocr_languages);
     let options = IndexOptions {
         include_content: settings.search.index_content,
         max_file_size_mb: u64::from(settings.search.max_file_size_mb.max(1)),
         max_text_kb: settings.search.max_text_kb.max(1) as usize,
+        ocr_enabled,
+        ocr_languages: settings.search.ocr_languages.clone(),
     };
     let key = path_key(&path);
     let cancel = Arc::new(AtomicBool::new(false));
@@ -4240,6 +4373,41 @@ fn refresh_all(app: &AppWindow, state: &AppState) {
     app.set_search_regex(state.search_regex);
     app.set_search_case_sensitive(state.search_case_sensitive);
 
+    let selected_settings = state.selected.as_ref().map(|path| {
+        state
+            .config
+            .folder(path)
+            .cloned()
+            .unwrap_or_else(|| FolderSettings::new(path.as_path()))
+    });
+    let requested_ocr_languages = selected_settings
+        .as_ref()
+        .map(|settings| settings.search.ocr_languages.as_str())
+        .unwrap_or("rus+eng");
+    let ocr_tool_ok = ocr_tool_ready(&state.ocr_availability, requested_ocr_languages);
+    let search_ocr_ready = selected_settings
+        .as_ref()
+        .is_some_and(|settings| folder_ocr_search_ready(state, settings));
+    let (search_ocr_hint, search_ocr_hint_kind) = if !ocr_tool_ok {
+        format_ocr_status(&s, &state.ocr_availability, requested_ocr_languages)
+    } else if let Some(settings) = &selected_settings {
+        if !settings.search.index_content {
+            (s.text("settings_ocr_needs_content"), 2)
+        } else if !settings.search.ocr_enabled {
+            (s.text("search_ocr_disabled_folder"), 2)
+        } else if !settings.search.include_ocr_in_content {
+            (s.text("search_ocr_disabled_settings"), 2)
+        } else {
+            (s.text("search_ocr_hint_ready"), 0)
+        }
+    } else {
+        (String::new(), 0)
+    };
+    app.set_search_include_ocr(search_ocr_ready && state.search_include_ocr);
+    app.set_search_ocr_ready(search_ocr_ready);
+    app.set_search_ocr_hint(SharedString::from(search_ocr_hint));
+    app.set_search_ocr_hint_kind(search_ocr_hint_kind);
+
     let type_labels: Vec<SharedString> = type_filter_labels(&s, overview_folder_language)
         .into_iter()
         .map(SharedString::from)
@@ -4457,6 +4625,22 @@ fn refresh_all(app: &AppWindow, state: &AppState) {
         app.set_settings_date_index(date_index(settings.date_source));
         app.set_settings_move_subfolders(settings.move_subfolders);
         app.set_settings_index_content(settings.search.index_content);
+        let ocr_usable = ocr_tool_ready(&state.ocr_availability, &settings.search.ocr_languages);
+        let (mut ocr_status, mut ocr_status_kind) =
+            format_ocr_status(&s, &state.ocr_availability, &settings.search.ocr_languages);
+        if ocr_status_kind == 0 || ocr_usable {
+            if !settings.search.index_content {
+                ocr_status = s.text("settings_ocr_needs_content");
+                ocr_status_kind = 2;
+            } else {
+                ocr_status = format!("{} {}", ocr_status, s.text("ocr_time_hint"));
+            }
+        }
+        app.set_settings_ocr_enabled(settings.search.ocr_enabled);
+        app.set_settings_include_ocr(settings.search.include_ocr_in_content);
+        app.set_settings_ocr_ready(settings.search.index_content && ocr_usable);
+        app.set_settings_ocr_status(SharedString::from(ocr_status));
+        app.set_settings_ocr_status_kind(ocr_status_kind);
         app.set_settings_folder_lang_index(folder_lang_index(settings.folder_language));
         app.set_settings_lang_mismatch(state.lang_mismatch);
         let [inc0, inc1, inc2, inc3] = build_group_chip_rows(&settings, &settings.include_groups);
@@ -4502,6 +4686,11 @@ fn refresh_all(app: &AppWindow, state: &AppState) {
         app.set_settings_exclude_error(SharedString::default());
         app.set_settings_max_size_error(SharedString::default());
         app.set_settings_max_text_error(SharedString::default());
+        app.set_settings_ocr_enabled(false);
+        app.set_settings_include_ocr(true);
+        app.set_settings_ocr_ready(false);
+        app.set_settings_ocr_status(SharedString::default());
+        app.set_settings_ocr_status_kind(0);
         let empty = || ModelRc::new(VecModel::from(Vec::<FilterGroupChip>::new()));
         app.set_include_group_row0(empty());
         app.set_include_group_row1(empty());

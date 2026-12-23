@@ -94,6 +94,19 @@ pub fn format_index_status(s: &Strings, language: Language, stats: &IndexStats) 
 
 /// Notification text and tone after an indexing run.
 pub fn format_index_report(s: &Strings, report: &IndexReport) -> (String, i32) {
+    if report.ocr_timed_out {
+        let processed = report.added_or_updated.saturating_add(report.unchanged);
+        return (
+            s.format(
+                "search_index_ocr_timeout",
+                &[
+                    ("done", &processed.to_string()),
+                    ("total", &report.total_files.to_string()),
+                ],
+            ),
+            2,
+        );
+    }
     if report.cancelled {
         let processed = report.added_or_updated.saturating_add(report.unchanged);
         return (
@@ -382,6 +395,7 @@ mod tests {
             removed: 1,
             errors: 1,
             cancelled: false,
+            ocr_timed_out: false,
             elapsed_ms: 10,
         };
         let (text, tone) = format_index_report(&ru, &report);
@@ -409,6 +423,16 @@ mod tests {
         let (text, tone) = format_index_report(&ru, &report);
         assert_eq!(tone, 2);
         assert!(text.contains("обработано 5 из 10"), "{text}");
+
+        // OCR timeout has a dedicated message even though it cancels the run.
+        report.ocr_timed_out = true;
+        let (text, tone) = format_index_report(&ru, &report);
+        assert_eq!(tone, 2);
+        assert!(text.contains("лимит OCR 10 минут"), "{text}");
+        assert!(text.contains("обработано 5 из 10"), "{text}");
+        let (text, tone) = format_index_report(&en, &report);
+        assert_eq!(tone, 2);
+        assert!(text.contains("10-minute OCR limit"), "{text}");
     }
 
     #[test]

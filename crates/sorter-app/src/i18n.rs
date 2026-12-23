@@ -197,7 +197,6 @@ pub fn apply_language(app: &AppWindow, language: Language) {
     app.set_t_search_size_from_placeholder(s.get("search_size_from_placeholder").into());
     app.set_t_search_size_to_placeholder(s.get("search_size_to_placeholder").into());
     app.set_t_search_ocr(s.get("search_ocr").into());
-    app.set_t_search_ocr_soon(s.get("search_ocr_soon").into());
     app.set_t_search_slow_hint(s.get("search_slow_hint").into());
     app.set_t_search_no_folders(s.get("search_no_folders").into());
     app.set_t_search_go_sort(s.get("search_go_sort").into());
@@ -239,7 +238,7 @@ pub fn apply_language(app: &AppWindow, language: Language) {
     app.set_t_settings_max_size(s.get("settings_max_size").into());
     app.set_t_settings_max_text(s.get("settings_max_text").into());
     app.set_t_settings_ocr(s.get("settings_ocr").into());
-    app.set_t_settings_ocr_soon(s.get("settings_ocr_soon").into());
+    app.set_t_settings_include_ocr(s.get("settings_include_ocr").into());
     app.set_t_settings_folder_lang(s.get("settings_folder_lang").into());
     app.set_folder_lang_items(model(
         &s,
