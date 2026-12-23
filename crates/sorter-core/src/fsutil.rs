@@ -63,13 +63,15 @@ pub fn atomic_write(path: &Path, bytes: &[u8], make_backup: bool) -> io::Result<
         false
     };
 
+    #[cfg(windows)]
     let replace_result = (|| -> io::Result<()> {
-        #[cfg(windows)]
         if path.exists() {
             fs::remove_file(path)?;
         }
         fs::rename(&tmp, path)
     })();
+    #[cfg(not(windows))]
+    let replace_result = fs::rename(&tmp, path);
 
     if let Err(err) = replace_result {
         let _ = fs::remove_file(&tmp);

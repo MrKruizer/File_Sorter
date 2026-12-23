@@ -82,7 +82,7 @@ Version: ${VERSION}
 Section: utils
 Priority: optional
 Architecture: amd64
-Depends: libc6, libgcc-s1, libx11-6, libxcb1, libxkbcommon0, libxkbcommon-x11-0, libgl1
+Depends: libc6, libgcc-s1, libx11-6, libxcb1, libxcursor1, libxkbcommon0, libxkbcommon-x11-0, libgl1
 Recommends: tesseract-ocr, tesseract-ocr-rus, tesseract-ocr-eng, zenity | kdialog
 Maintainer: Sorter contributors <sorter@users.noreply.github.com>
 Description: Sort files by date into YYYY/MM/DD folders

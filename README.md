@@ -56,13 +56,13 @@ Downloads/
 - **Автозапуск и расписание (опционально)**: по умолчанию выключено. В «Настройках» для папки можно включить автоматическую сортировку при входе в систему или ежедневно по расписанию `daily@HH:MM`. Sorter запускает безопасный режим без окна (`sorter --autosort`): конфликты «Спрашивать» пропускаются, пути из `PATH` остаются на месте, операции пишутся в обычный журнал с возможностью отката, а итоги — в `logs/autosort.log`. Записи создаются только для текущего пользователя (Windows: `HKCU\...\Run` и Планировщик; Linux: systemd user service/timer), без прав администратора и без изменения `PATH`; при выключении удаляются.
 - **Подтверждение перезаписи и предупреждение о правах**: выбор политики «Перезаписать», кнопка «Перезаписать» в `ask`-конфликте и запуск плана с политикой `overwrite` требуют отдельного модального подтверждения; отмена ничего не меняет, а вытесненные файлы сохраняются в `backups/`. Для разрешённой папки вне профиля пользователя показывается информационное предупреждение о возможных правах администратора (Sorter сам права не повышает).
 - **Локальное логирование**: `logs/sorter.log` с уровнями `error`/`warn`/`info`/`debug` (выбор в «Настройках» → «Общие», по умолчанию `info`) и ротацией при 1 МиБ в `sorter.log.1`; содержимое файлов, OCR-текст и поисковые запросы не записываются, ошибки логирования не влияют на работу.
-- **Установщик и portable-сборка**: `scripts/package-windows.ps1` собирает `dist/Sorter-<версия>-windows-x64-portable.zip` (в архиве `sorter.exe` с иконкой и версией, маркер `sorter.portable`, лицензия и `THIRD_PARTY_NOTICES.md`) и `dist/Sorter-<версия>-windows-x64-setup.exe` (Inno Setup 6.7.4: установка для текущего пользователя без администратора, русский/английский мастер, ярлыки, деинсталлятор не удаляет `%APPDATA%\Sorter`). Для Linux готовится `scripts/package-linux.sh` (tar.gz и `.deb`), для Windows 7 — отдельный legacy-скрипт `scripts/build-win7.ps1` (Rust 1.77.2 + Slint 1.9.2). Артефакты не подписаны Authenticode; подробности и статус проверки — в [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) и [docs/STATUS.md](docs/STATUS.md).
+- **Установщик и portable-сборка**: `scripts/package-windows.ps1` собирает `dist/Sorter-<версия>-windows-x64-portable.zip` (в архиве `sorter.exe` с иконкой и версией, маркер `sorter.portable`, лицензия и `THIRD_PARTY_NOTICES.md`) и `dist/Sorter-<версия>-windows-x64-setup.exe` (Inno Setup 6.7.4: установка для текущего пользователя без администратора, русский/английский мастер, ярлыки, деинсталлятор не удаляет `%APPDATA%\Sorter`). Для Linux `scripts/package-linux.sh` собирает tar.gz и `.deb` (проверено в T-031 на Debian 12; `.deb` зависит от `libxcursor1`, `Recommends` — системный Tesseract), для Windows 7 — отдельный legacy-скрипт `scripts/build-win7.ps1` (Rust 1.77.2 + Slint 1.9.2). Артефакты не подписаны Authenticode; подробности и статус проверки — в [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) и [docs/STATUS.md](docs/STATUS.md).
 - **Только перемещение — файлы никогда не удаляются.** Перезапись сохраняет старый файл в `backups/<id операции>/`.
 - **Интерфейс на русском и английском**, тёмная системная тема не ломает светлый интерфейс (собственные контролы).
 
 ### В разработке
 
-- [ ] **Docker-проверка Linux** (T-031), отдельная сборка для Windows 7 (legacy-скрипт готов; проверка на реальной Win7/VM требуется).
+- [ ] Нативная сборка и GUI-проверка Linux на реальном рабочем столе (T-031 проверила Debian 12 в QEMU: тесты, clippy, headless, Xvfb/software renderer, tar.gz/.deb; Docker на этом ПК недоступен), отдельная сборка для Windows 7 (legacy-скрипт готов; проверка на реальной Win7/VM требуется).
 - [ ] **Долги по REQUIREMENTS:** пакетная сортировка по нескольким сохранённым папкам и оставшиеся укрепления отката/журнала (T-026, T-028, T-029).
 - [ ] Горячие клавиши, тёмная тема, ограничение минимального размера окна.
 
@@ -121,9 +121,9 @@ cd File_Sorter
 cargo run -p sorter-app
 ```
 
-Нужны Rust 1.95+ и C++ Build Tools (Windows: MSVC + Windows SDK). Для OCR дополнительно нужен установленный локальный [Tesseract](https://github.com/tesseract-ocr/tesseract) 5.x с языками `rus` и `eng` (в PATH или в стандартном каталоге Windows); без него приложение работает, а OCR-опции отключены с пояснением. Подробности, включая обход неполного VS 2022, — в [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
+Нужны Rust 1.95+ и C++ Build Tools (Windows: MSVC + Windows SDK). Для OCR дополнительно нужен установленный локальный [Tesseract](https://github.com/tesseract-ocr/tesseract) 5.x с языками `rus` и `eng` (в `<exe_dir>\ocr`, PATH или стандартном каталоге Windows; в Windows-пакетах есть опциональный `ocr/`); без него приложение работает, а OCR-опции отключены с пояснением. Подробности, включая обход неполного VS 2022, — в [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
 
-Целевые платформы: Windows 10/11 x64, Windows 7 SP1 x64 (отдельная legacy-сборка) и Linux x64. Основная сборка и установщик проверены на Windows 10; Linux-пакет проверяется в контейнере (T-031), Win7 — на реальной системе/VM.
+Целевые платформы: Windows 10/11 x64, Windows 7 SP1 x64 (отдельная legacy-сборка) и Linux x64. Основная сборка и установщик проверены на Windows 10; Linux-пакет проверен на Debian 12 в QEMU (T-031: тесты, clippy, headless, GUI под Xvfb/software renderer, tar.gz/.deb; Docker на этом ПК недоступен), Win7 — на реальной системе/VM.
 
 ### Сборка релизов
 
@@ -140,6 +140,8 @@ powershell -ExecutionPolicy Bypass -File scripts\build-win7.ps1
 
 ```bash
 # Linux x64: tar.gz и (при наличии dpkg-deb) .deb
+# Зависимости .deb: libc6, libgcc-s1, libx11-6, libxcb1, libxcursor1,
+# libxkbcommon0, libxkbcommon-x11-0, libgl1; Recommends: tesseract-ocr*, zenity|kdialog
 bash scripts/package-linux.sh
 ```
 

@@ -30,8 +30,8 @@ sorter --autosort [--trigger logon | --schedule daily@HH:MM] [--portable]
 
 Зависимости
 -----------
-Для GUI нужны X11 или Wayland и OpenGL (libx11, libxcb, libxkbcommon,
-libGL). Для диалога выбора папки используются zenity или kdialog
+Для GUI нужны X11 или Wayland и OpenGL (libx11, libxcb, libxcursor,
+libxkbcommon, libGL). Для диалога выбора папки используются zenity или kdialog
 (необязательно; без них путь вводится вручную). OCR использует локальный
 Tesseract (пакеты tesseract-ocr, tesseract-ocr-rus, tesseract-ocr-eng),
 если он установлен; без него OCR-опции отключены. Сетевые запросы

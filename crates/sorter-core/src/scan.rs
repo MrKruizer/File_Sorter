@@ -102,7 +102,7 @@ fn is_date_container_name(name: &str) -> bool {
     name.len() == 4 && name.bytes().all(|byte| byte.is_ascii_digit())
 }
 
-fn hidden_or_system(name: &str, meta: &Metadata) -> Option<HiddenKind> {
+fn hidden_or_system(name: &str, _meta: &Metadata) -> Option<HiddenKind> {
     let lower = name.to_lowercase();
     if matches!(
         lower.as_str(),
@@ -113,7 +113,7 @@ fn hidden_or_system(name: &str, meta: &Metadata) -> Option<HiddenKind> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        let attrs = meta.file_attributes();
+        let attrs = _meta.file_attributes();
         const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
         const FILE_ATTRIBUTE_SYSTEM: u32 = 0x4;
         if attrs & FILE_ATTRIBUTE_HIDDEN != 0 {

@@ -17,6 +17,7 @@ use sorter_core::fsutil::atomic_write;
 use sorter_core::paths::DataPaths;
 
 const MANIFEST_FILE: &str = "autostart.json";
+#[cfg(windows)]
 const LOGON_VALUE_NAME: &str = "SorterAutosort";
 #[cfg(not(windows))]
 const LOGON_SERVICE_NAME: &str = "sorter-autosort.service";

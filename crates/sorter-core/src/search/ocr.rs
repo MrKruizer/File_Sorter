@@ -296,17 +296,20 @@ fn candidate_programs() -> Vec<PathBuf> {
     let path_entries: Vec<PathBuf> = std::env::var_os("PATH")
         .map(|value| std::env::split_paths(&value).collect())
         .unwrap_or_default();
-    let mut extra_roots: Vec<PathBuf> = Vec::new();
     #[cfg(windows)]
-    {
+    let extra_roots = {
+        let mut roots: Vec<PathBuf> = Vec::new();
         for variable in ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"] {
             if let Some(base) = std::env::var_os(variable) {
-                extra_roots.push(PathBuf::from(base).join("Tesseract-OCR"));
+                roots.push(PathBuf::from(base).join("Tesseract-OCR"));
             }
         }
-        extra_roots.push(PathBuf::from(r"C:\Program Files\Tesseract-OCR"));
-        extra_roots.push(PathBuf::from(r"C:\Program Files (x86)\Tesseract-OCR"));
-    }
+        roots.push(PathBuf::from(r"C:\Program Files\Tesseract-OCR"));
+        roots.push(PathBuf::from(r"C:\Program Files (x86)\Tesseract-OCR"));
+        roots
+    };
+    #[cfg(not(windows))]
+    let extra_roots: Vec<PathBuf> = Vec::new();
     candidate_programs_from(exe_dir.as_deref(), &path_entries, &extra_roots)
 }
 

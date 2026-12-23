@@ -73,7 +73,7 @@ scripts/gen_third_party_notices.py # THIRD_PARTY_NOTICES.md из Cargo.lock (std
 scripts/package-ocr.ps1     # OCR-пакет: проверка source.sha256, strip --strip-debug, manifest.json, zip + SHA256SUMS-ocr.txt
 scripts/package-windows.ps1 # Windows portable zip + Inno Setup установщик (+ ocr/ при наличии dist/ocr) + SHA256SUMS.txt
 scripts/build-win7.ps1      # Win7 legacy staging/build/package (Rust 1.77.2 + Slint 1.9.2; + ocr/ при наличии)
-scripts/package-linux.sh    # Linux tar.gz + .deb (Recommends tesseract-ocr*; проверка в T-031)
+scripts/package-linux.sh    # Linux tar.gz + .deb (Depends libxcursor1 и др., Recommends tesseract-ocr*; проверено в T-031 на Debian 12)
 ```
 
 ## Поток данных
