@@ -10,6 +10,10 @@ use std::time::{Duration, Instant};
 use chrono::Local;
 use slint::{ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel, Weak};
 use sorter_core::autosort::parse_daily_schedule;
+use sorter_core::batch::{
+    build_batch_plan, execute_batch_plan, BatchExecProgress, BatchExecutionOutcome,
+    BatchExecutionReport, BatchFolderError, BatchSortPlan,
+};
 use sorter_core::classify::FileType;
 use sorter_core::config::{
     all_filter_group_ids, load_config, normalize_group_list, save_config, AppConfig,
@@ -24,7 +28,7 @@ use sorter_core::overview::{load_day, scan_overview, DayContents, DayEntry, DayK
 use sorter_core::path_guard::{missing_path_entries, PathGuard};
 use sorter_core::paths::{normalize_path, path_key, DataPaths};
 use sorter_core::plan::{
-    build_plan, ConflictChoice, PlanSkipReason, PlanSummary, Resolution, SortPlan,
+    build_plan, ConflictChoice, PlanItem, PlanSkipReason, PlanSummary, Resolution, SortPlan,
 };
 use sorter_core::scan::{EntryKind, SkipReason};
 use sorter_core::search::duplicates::{
@@ -62,8 +66,8 @@ use crate::settings_form::{
 };
 use crate::shell::{open_path, reveal_in_folder};
 use crate::{
-    AppPalette, AppWindow, FilterGroupChip, JournalItemRow, JournalRow, OverviewChip,
-    OverviewDayRow, OverviewTreeRow, PlanRow, SearchRow,
+    AppPalette, AppWindow, BatchFolderRow, FilterGroupChip, JournalItemRow, JournalRow,
+    OverviewChip, OverviewDayRow, OverviewTreeRow, PlanRow, SearchRow,
 };
 
 const MIN_WINDOW_WIDTH: u32 = 960;
@@ -98,8 +102,11 @@ enum SearchOutcome {
 
 enum WorkerEvent {
     PlanDone(Result<SortPlan, CoreError>),
+    BatchPlanDone(Result<BatchSortPlan, CoreError>),
     Progress(ExecProgress),
+    BatchProgress(BatchExecProgress),
     ExecuteDone(Result<OperationRecord, CoreError>),
+    BatchExecuteDone(Result<BatchExecutionReport, CoreError>),
     UndoDone(Result<OperationRecord, CoreError>),
     OverviewDone {
         folder_key: String,
@@ -163,9 +170,12 @@ enum ConfirmAction {
     /// Resolving an `ask` conflict with "Overwrite" requires confirmation.
     ResolveOverwrite {
         apply_all: bool,
+        batch: bool,
     },
     /// The overwrite policy also confirms at execution start.
-    ExecuteOverwrite,
+    ExecuteOverwrite {
+        batch: bool,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -186,6 +196,9 @@ struct AppState {
     language: Language,
     selected: Option<PathBuf>,
     plan: Option<Arc<SortPlan>>,
+    batch_mode: bool,
+    batch_selected: BTreeSet<String>,
+    batch_plan: Option<Arc<BatchSortPlan>>,
     job: Option<JobKind>,
     cancel: Option<Arc<AtomicBool>>,
     tx: Sender<WorkerEvent>,
@@ -370,6 +383,9 @@ impl Controller {
             language,
             selected,
             plan: None,
+            batch_mode: false,
+            batch_selected: BTreeSet::new(),
+            batch_plan: None,
             job: None,
             cancel: None,
             tx,
@@ -552,6 +568,30 @@ impl Controller {
         app.on_add_folder(move |path| {
             if let Some(app) = weak.upgrade() {
                 ctrl.add_folder(&app, path.as_str());
+            }
+        });
+
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        app.on_batch_toggle(move || {
+            if let Some(app) = weak.upgrade() {
+                ctrl.batch_toggle(&app);
+            }
+        });
+
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        app.on_batch_folder_toggled(move |index| {
+            if let Some(app) = weak.upgrade() {
+                ctrl.batch_folder_toggled(&app, index);
+            }
+        });
+
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        app.on_batch_select_all(move |select| {
+            if let Some(app) = weak.upgrade() {
+                ctrl.batch_select_all(&app, select);
             }
         });
 
@@ -1466,6 +1506,10 @@ impl Controller {
                     state.settings_saved_note = false;
                     state.settings_save_error = None;
                     state.plan = None;
+                    if state.batch_mode {
+                        state.batch_selected.insert(path_key(&path));
+                        state.batch_plan = None;
+                    }
                     state.result = None;
                     state.progress_done = 0;
                     state.progress_total = 0;
@@ -1494,6 +1538,9 @@ impl Controller {
     fn select_policy(&self, app: &AppWindow, index: i32) {
         {
             let mut state = self.state.borrow_mut();
+            if state.batch_mode {
+                return;
+            }
             let Some(path) = state.selected.clone() else {
                 return;
             };
@@ -1524,6 +1571,15 @@ impl Controller {
     }
 
     fn analyze(&self, app: &AppWindow) {
+        let batch = self.state.borrow().batch_mode;
+        if batch {
+            self.analyze_batch(app);
+        } else {
+            self.analyze_single(app);
+        }
+    }
+
+    fn analyze_single(&self, app: &AppWindow) {
         let spawned = {
             let mut state = self.state.borrow_mut();
             if state.job.is_some() {
@@ -1566,6 +1622,7 @@ impl Controller {
             state.job = Some(JobKind::Analyze);
             state.cancel = Some(Arc::new(AtomicBool::new(false)));
             state.plan = None;
+            state.batch_plan = None;
             state.result = None;
             state.progress_done = 0;
             state.progress_total = 0;
@@ -1582,7 +1639,59 @@ impl Controller {
         }
     }
 
+    fn analyze_batch(&self, app: &AppWindow) {
+        let spawned = {
+            let mut state = self.state.borrow_mut();
+            if state.job.is_some() {
+                return;
+            }
+            flush_settings_save(&mut state);
+            let folders = selected_batch_folders(&state);
+            let s = Strings::load(state.language);
+            if folders.is_empty() {
+                state.result = Some((s.text("sort_batch_no_folders"), 2));
+                drop(state);
+                self.refresh(app);
+                return;
+            }
+            log_event(
+                &state,
+                LogLevel::Info,
+                &format!("batch sort analyze started: folders={}", folders.len()),
+            );
+            let tx = state.tx.clone();
+            let guard = state.guard.clone();
+            let config = state.config.clone();
+            state.job = Some(JobKind::Analyze);
+            state.cancel = Some(Arc::new(AtomicBool::new(false)));
+            state.plan = None;
+            state.batch_plan = None;
+            state.result = None;
+            state.progress_done = 0;
+            state.progress_total = 0;
+            state.progress_current = None;
+            std::thread::spawn(move || {
+                let result = build_batch_plan(&folders, &config, &guard);
+                let _ = tx.send(WorkerEvent::BatchPlanDone(result));
+            });
+            true
+        };
+        if spawned {
+            self.start_timer(app);
+            self.refresh(app);
+        }
+    }
+
     fn execute(&self, app: &AppWindow) {
+        let batch = self.state.borrow().batch_mode;
+        if batch {
+            self.execute_batch(app);
+        } else {
+            self.execute_single(app);
+        }
+    }
+
+    fn execute_single(&self, app: &AppWindow) {
         let spawned = {
             let mut state = self.state.borrow_mut();
             if state.job.is_some() {
@@ -1625,7 +1734,7 @@ impl Controller {
                         &s.text("confirm_overwrite_ok"),
                         &s.text("confirm_cancel"),
                     );
-                    state.confirm = Some(ConfirmAction::ExecuteOverwrite);
+                    state.confirm = Some(ConfirmAction::ExecuteOverwrite { batch: false });
                     return;
                 }
             }
@@ -1644,6 +1753,7 @@ impl Controller {
             let paths = state.paths.clone();
             let cancel = Arc::new(AtomicBool::new(false));
             state.job = Some(JobKind::Execute);
+            state.batch_plan = None;
             state.cancel = Some(Arc::clone(&cancel));
             state.result = None;
             state.progress_done = 0;
@@ -1664,6 +1774,164 @@ impl Controller {
         }
     }
 
+    fn execute_batch(&self, app: &AppWindow) {
+        let spawned = {
+            let mut state = self.state.borrow_mut();
+            if state.job.is_some() {
+                return;
+            }
+            flush_settings_save(&mut state);
+            let Some(batch_plan) = state.batch_plan.clone() else {
+                return;
+            };
+            let pending = batch_plan.pending_conflicts();
+            if pending > 0 {
+                let s = Strings::load(state.language);
+                state.result = Some((
+                    s.format("error_unresolved", &[("n", &pending.to_string())]),
+                    3,
+                ));
+                drop(state);
+                self.refresh(app);
+                return;
+            }
+            if batch_plan.summary().to_move == 0 {
+                return;
+            }
+            let overwrites = batch_overwrite_count(&batch_plan);
+            if overwrites > 0 && !state.overwrite_confirmed {
+                let s = Strings::load(state.language);
+                let message = s.format(
+                    "confirm_overwrite_batch_execute_message",
+                    &[("n", &overwrites.to_string())],
+                );
+                show_confirm(
+                    app,
+                    &s.text("confirm_overwrite_title"),
+                    &message,
+                    &s.text("confirm_overwrite_ok"),
+                    &s.text("confirm_cancel"),
+                );
+                state.confirm = Some(ConfirmAction::ExecuteOverwrite { batch: true });
+                return;
+            }
+            state.overwrite_confirmed = false;
+            log_event(
+                &state,
+                LogLevel::Info,
+                &format!(
+                    "batch sort execute started: folders={} to_move={}",
+                    batch_plan.entries.len(),
+                    batch_plan.summary().to_move
+                ),
+            );
+            let tx = state.tx.clone();
+            let paths = state.paths.clone();
+            let guard = state.guard.clone();
+            let cancel = Arc::new(AtomicBool::new(false));
+            state.job = Some(JobKind::Execute);
+            state.cancel = Some(Arc::clone(&cancel));
+            state.result = None;
+            state.progress_done = 0;
+            state.progress_total = batch_plan.execution_item_total();
+            state.progress_current = None;
+            std::thread::spawn(move || {
+                let progress_tx = tx.clone();
+                let mut progress = |event: BatchExecProgress| {
+                    let _ = progress_tx.send(WorkerEvent::BatchProgress(event));
+                };
+                let result =
+                    execute_batch_plan(&batch_plan, &paths, &guard, &cancel, &mut progress);
+                let _ = tx.send(WorkerEvent::BatchExecuteDone(result));
+            });
+            true
+        };
+        if spawned {
+            self.start_timer(app);
+            self.refresh(app);
+        }
+    }
+
+    fn batch_toggle(&self, app: &AppWindow) {
+        {
+            let mut state = self.state.borrow_mut();
+            if state.job.is_some() {
+                return;
+            }
+            state.batch_mode = !state.batch_mode;
+            if state.batch_mode {
+                let keys: BTreeSet<String> = saved_folders(&state.config)
+                    .iter()
+                    .map(|p| path_key(p))
+                    .collect();
+                state.batch_selected.retain(|key| keys.contains(key));
+                if state.batch_selected.is_empty() {
+                    if let Some(path) = &state.selected {
+                        let key = path_key(path);
+                        if keys.contains(&key) {
+                            state.batch_selected.insert(key);
+                        }
+                    }
+                }
+                app.set_folders_open(false);
+            }
+            state.result = None;
+        }
+        self.refresh(app);
+    }
+
+    fn batch_folder_toggled(&self, app: &AppWindow, index: i32) {
+        {
+            let mut state = self.state.borrow_mut();
+            if state.job.is_some() || !state.batch_mode || index < 0 {
+                return;
+            }
+            let folders = saved_folders(&state.config);
+            let Some(path) = folders.get(index as usize).cloned() else {
+                return;
+            };
+            let key = path_key(&path);
+            if !state.batch_selected.remove(&key) {
+                state.batch_selected.insert(key);
+            }
+            if state.batch_plan.take().is_some() {
+                let s = Strings::load(state.language);
+                state.result = Some((s.text("sort_batch_changed"), 2));
+            } else {
+                state.result = None;
+            }
+        }
+        self.refresh(app);
+    }
+
+    fn batch_select_all(&self, app: &AppWindow, select: bool) {
+        {
+            let mut state = self.state.borrow_mut();
+            if state.job.is_some() || !state.batch_mode {
+                return;
+            }
+            let next: BTreeSet<String> = if select {
+                saved_folders(&state.config)
+                    .iter()
+                    .map(|p| path_key(p))
+                    .collect()
+            } else {
+                BTreeSet::new()
+            };
+            if next == state.batch_selected {
+                return;
+            }
+            state.batch_selected = next;
+            if state.batch_plan.take().is_some() {
+                let s = Strings::load(state.language);
+                state.result = Some((s.text("sort_batch_changed"), 2));
+            } else {
+                state.result = None;
+            }
+        }
+        self.refresh(app);
+    }
+
     fn cancel(&self, app: &AppWindow) {
         {
             let state = self.state.borrow();
@@ -1677,48 +1945,88 @@ impl Controller {
     fn resolve_conflict(&self, app: &AppWindow, choice: i32, apply_to_all: bool) {
         {
             let mut state = self.state.borrow_mut();
-            let Some(plan) = state.plan.clone() else {
-                return;
-            };
-            let updated = (*plan).clone();
-            let Some(index) = updated
-                .items
-                .iter()
-                .position(|item| item.resolution == Resolution::Pending)
-            else {
-                return;
-            };
-            let choice = match choice {
-                0 => ConflictChoice::Rename,
-                1 => ConflictChoice::Skip,
-                _ => ConflictChoice::Overwrite,
-            };
-            if choice == ConflictChoice::Overwrite {
-                let s = Strings::load(state.language);
-                let pending = updated.pending_conflicts();
-                let message = if apply_to_all && pending > 1 {
-                    s.format(
-                        "confirm_overwrite_all_message",
-                        &[("n", &pending.to_string())],
-                    )
-                } else {
-                    s.format(
-                        "confirm_overwrite_conflict_message",
-                        &[("target", &updated.items[index].target.to_string_lossy())],
-                    )
+            let conflict_choice = choice_from_index(choice);
+            if state.batch_mode {
+                let Some(plan) = state.batch_plan.clone() else {
+                    return;
                 };
-                show_confirm(
-                    app,
-                    &s.text("confirm_overwrite_title"),
-                    &message,
-                    &s.text("confirm_overwrite_ok"),
-                    &s.text("confirm_cancel"),
-                );
-                state.confirm = Some(ConfirmAction::ResolveOverwrite {
-                    apply_all: apply_to_all,
-                });
+                let updated = (*plan).clone();
+                let Some((folder_index, item_index)) = updated.first_pending_conflict() else {
+                    return;
+                };
+                if conflict_choice == ConflictChoice::Overwrite {
+                    let s = Strings::load(state.language);
+                    let pending = updated.pending_conflicts();
+                    let target = updated.entries[folder_index]
+                        .result
+                        .as_ref()
+                        .map(|folder_plan| folder_plan.items[item_index].target.clone())
+                        .unwrap_or_default();
+                    let message = if apply_to_all && pending > 1 {
+                        s.format(
+                            "confirm_overwrite_all_message",
+                            &[("n", &pending.to_string())],
+                        )
+                    } else {
+                        s.format(
+                            "confirm_overwrite_conflict_message",
+                            &[("target", &target.to_string_lossy())],
+                        )
+                    };
+                    show_confirm(
+                        app,
+                        &s.text("confirm_overwrite_title"),
+                        &message,
+                        &s.text("confirm_overwrite_ok"),
+                        &s.text("confirm_cancel"),
+                    );
+                    state.confirm = Some(ConfirmAction::ResolveOverwrite {
+                        apply_all: apply_to_all,
+                        batch: true,
+                    });
+                } else {
+                    apply_batch_conflict_choice(&mut state, conflict_choice, apply_to_all);
+                }
             } else {
-                apply_conflict_choice(&mut state, choice, apply_to_all);
+                let Some(plan) = state.plan.clone() else {
+                    return;
+                };
+                let updated = (*plan).clone();
+                let Some(index) = updated
+                    .items
+                    .iter()
+                    .position(|item| item.resolution == Resolution::Pending)
+                else {
+                    return;
+                };
+                if conflict_choice == ConflictChoice::Overwrite {
+                    let s = Strings::load(state.language);
+                    let pending = updated.pending_conflicts();
+                    let message = if apply_to_all && pending > 1 {
+                        s.format(
+                            "confirm_overwrite_all_message",
+                            &[("n", &pending.to_string())],
+                        )
+                    } else {
+                        s.format(
+                            "confirm_overwrite_conflict_message",
+                            &[("target", &updated.items[index].target.to_string_lossy())],
+                        )
+                    };
+                    show_confirm(
+                        app,
+                        &s.text("confirm_overwrite_title"),
+                        &message,
+                        &s.text("confirm_overwrite_ok"),
+                        &s.text("confirm_cancel"),
+                    );
+                    state.confirm = Some(ConfirmAction::ResolveOverwrite {
+                        apply_all: apply_to_all,
+                        batch: false,
+                    });
+                } else {
+                    apply_conflict_choice(&mut state, conflict_choice, apply_to_all);
+                }
             }
         }
         self.refresh(app);
@@ -1730,13 +2038,23 @@ impl Controller {
             if state.job.is_some() {
                 return;
             }
-            let Some(plan) = state.plan.clone() else {
-                return;
-            };
-            let mut updated = (*plan).clone();
-            updated.resolve_path_warning(ignore);
-            state.plan = Some(Arc::new(updated));
-            state.result = None;
+            if state.batch_mode {
+                let Some(plan) = state.batch_plan.clone() else {
+                    return;
+                };
+                let mut updated = (*plan).clone();
+                updated.resolve_path_warning(ignore);
+                state.batch_plan = Some(Arc::new(updated));
+                state.result = None;
+            } else {
+                let Some(plan) = state.plan.clone() else {
+                    return;
+                };
+                let mut updated = (*plan).clone();
+                updated.resolve_path_warning(ignore);
+                state.plan = Some(Arc::new(updated));
+                state.result = None;
+            }
         }
         self.refresh(app);
     }
@@ -3127,7 +3445,7 @@ impl Controller {
     fn confirm_accept(&self, app: &AppWindow) {
         app.set_confirm_visible(false);
         let mut stats_spawned = false;
-        let mut run_execute = false;
+        let mut run_execute: Option<bool> = None;
         let spawned = {
             let mut state = self.state.borrow_mut();
             let Some(action) = state.confirm.take() else {
@@ -3143,6 +3461,8 @@ impl Controller {
                     state.selected = next.clone();
                     state.config.ui.last_folder = next;
                     state.plan = None;
+                    state.batch_plan = None;
+                    state.batch_selected.remove(&path_key(&path));
                     state.result = None;
                     state.progress_done = 0;
                     state.progress_total = 0;
@@ -3204,20 +3524,32 @@ impl Controller {
                     apply_policy_choice(&mut state, &path, policy);
                     false
                 }
-                ConfirmAction::ResolveOverwrite { apply_all } => {
-                    apply_conflict_choice(&mut state, ConflictChoice::Overwrite, apply_all);
+                ConfirmAction::ResolveOverwrite { apply_all, batch } => {
+                    if batch {
+                        apply_batch_conflict_choice(
+                            &mut state,
+                            ConflictChoice::Overwrite,
+                            apply_all,
+                        );
+                    } else {
+                        apply_conflict_choice(&mut state, ConflictChoice::Overwrite, apply_all);
+                    }
                     false
                 }
-                ConfirmAction::ExecuteOverwrite => {
+                ConfirmAction::ExecuteOverwrite { batch } => {
                     state.overwrite_confirmed = true;
-                    run_execute = true;
+                    run_execute = Some(batch);
                     false
                 }
             }
         };
         sync_settings_text(app, &self.state.borrow());
-        if run_execute {
-            self.execute(app);
+        if let Some(batch) = run_execute {
+            if batch {
+                self.execute_batch(app);
+            } else {
+                self.execute_single(app);
+            }
             return;
         }
         self.refresh(app);
@@ -4324,6 +4656,61 @@ fn apply_conflict_choice(state: &mut AppState, choice: ConflictChoice, apply_to_
     }
 }
 
+fn choice_from_index(choice: i32) -> ConflictChoice {
+    match choice {
+        0 => ConflictChoice::Rename,
+        1 => ConflictChoice::Skip,
+        _ => ConflictChoice::Overwrite,
+    }
+}
+
+fn batch_overwrite_count(plan: &BatchSortPlan) -> usize {
+    plan.ready_plans()
+        .filter(|folder_plan| folder_plan.policy == ConflictPolicy::Overwrite)
+        .map(|folder_plan| {
+            folder_plan
+                .items
+                .iter()
+                .filter(|item| item.resolution == Resolution::Overwrite)
+                .count()
+        })
+        .sum()
+}
+
+fn apply_batch_conflict_choice(state: &mut AppState, choice: ConflictChoice, apply_to_all: bool) {
+    let Some(plan) = state.batch_plan.clone() else {
+        return;
+    };
+    let mut updated = (*plan).clone();
+    let Some((folder_index, item_index)) = updated.first_pending_conflict() else {
+        return;
+    };
+    match updated.resolve_conflict(folder_index, item_index, choice, apply_to_all) {
+        Ok(()) => {
+            let pending = updated.pending_conflicts();
+            state.batch_plan = Some(Arc::new(updated));
+            state.result = None;
+            log_event(
+                state,
+                LogLevel::Info,
+                &format!(
+                    "batch ask conflict resolved: choice={choice:?} apply_all={apply_to_all} pending={pending}"
+                ),
+            );
+        }
+        Err(err) => {
+            state.batch_plan = Some(Arc::new(updated));
+            let text = format_error(state.language, &err);
+            log_event(
+                state,
+                LogLevel::Warn,
+                &format!("batch conflict resolution failed: {err}"),
+            );
+            state.result = Some((text, 3));
+        }
+    }
+}
+
 fn log_event(state: &AppState, level: LogLevel, message: &str) {
     logging::log(
         &state.paths,
@@ -4334,8 +4721,9 @@ fn log_event(state: &AppState, level: LogLevel, message: &str) {
 }
 
 fn invalidate_plan(state: &mut AppState, message_key: &str) {
-    if state.plan.is_some() {
-        state.plan = None;
+    let had_single = state.plan.take().is_some();
+    let had_batch = state.batch_plan.take().is_some();
+    if had_single || had_batch {
         let s = Strings::load(state.language);
         state.result = Some((s.text(message_key), 2));
         state.progress_done = 0;
@@ -4471,6 +4859,37 @@ fn saved_folders(config: &AppConfig) -> Vec<PathBuf> {
         .collect()
 }
 
+fn selected_batch_folders(state: &AppState) -> Vec<PathBuf> {
+    saved_folders(&state.config)
+        .into_iter()
+        .filter(|path| state.batch_selected.contains(&path_key(path)))
+        .collect()
+}
+
+fn folder_label(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| path.to_string_lossy().into_owned())
+}
+
+fn unique_folder_labels(folders: &[PathBuf]) -> Vec<String> {
+    let labels: Vec<String> = folders.iter().map(|path| folder_label(path)).collect();
+    let lower: Vec<String> = labels.iter().map(|label| label.to_lowercase()).collect();
+    labels
+        .iter()
+        .enumerate()
+        .map(|(index, label)| {
+            let duplicates = lower.iter().filter(|other| **other == lower[index]).count();
+            if duplicates > 1 {
+                folders[index].to_string_lossy().into_owned()
+            } else {
+                label.clone()
+            }
+        })
+        .collect()
+}
+
 fn theme_index(theme: Theme) -> i32 {
     match theme {
         Theme::System => 0,
@@ -4558,6 +4977,7 @@ fn apply_events(state: &mut AppState, events: Vec<WorkerEvent>) {
                 let items = plan.items.len();
                 let folder = plan.parent.clone();
                 state.plan = Some(Arc::new(plan));
+                state.batch_plan = None;
                 state.job = None;
                 state.cancel = None;
                 state.progress_done = 0;
@@ -4580,6 +5000,7 @@ fn apply_events(state: &mut AppState, events: Vec<WorkerEvent>) {
             }
             WorkerEvent::PlanDone(Err(err)) => {
                 state.plan = None;
+                state.batch_plan = None;
                 state.job = None;
                 state.cancel = None;
                 state.progress_done = 0;
@@ -4592,10 +5013,68 @@ fn apply_events(state: &mut AppState, events: Vec<WorkerEvent>) {
                     &format!("sort analyze failed: {err}"),
                 );
             }
+            WorkerEvent::BatchPlanDone(Ok(plan)) => {
+                let summary = plan.summary();
+                let entries = plan.entries.len();
+                let ready = plan.ready_folders();
+                let failed = plan.failed_folders();
+                state.plan = None;
+                state.batch_plan = Some(Arc::new(plan));
+                state.job = None;
+                state.cancel = None;
+                state.progress_done = 0;
+                state.progress_total = 0;
+                state.progress_current = None;
+                state.result = None;
+                log_event(
+                    state,
+                    LogLevel::Info,
+                    &format!(
+                        "batch sort plan ready: folders={} ready={} failed={} items={} to_move={} pending={}",
+                        entries,
+                        ready,
+                        failed,
+                        summary.items,
+                        summary.to_move,
+                        summary.conflicts_pending
+                    ),
+                );
+            }
+            WorkerEvent::BatchPlanDone(Err(err)) => {
+                state.plan = None;
+                state.batch_plan = None;
+                state.job = None;
+                state.cancel = None;
+                state.progress_done = 0;
+                state.progress_total = 0;
+                state.progress_current = None;
+                state.result = Some((format_error(state.language, &err), 3));
+                log_event(
+                    state,
+                    LogLevel::Error,
+                    &format!("batch sort analyze failed: {err}"),
+                );
+            }
             WorkerEvent::Progress(progress) => {
                 state.progress_done = progress.done;
                 state.progress_total = progress.total;
                 state.progress_current = progress.current;
+            }
+            WorkerEvent::BatchProgress(progress) => {
+                state.progress_done = progress.done;
+                state.progress_total = progress.total;
+                let label = folder_label(&progress.folder);
+                let mut text = format!(
+                    "{}/{} · {}",
+                    progress.folder_index + 1,
+                    progress.folders_total,
+                    label
+                );
+                if let Some(current) = &progress.current {
+                    text.push_str(" · ");
+                    text.push_str(current);
+                }
+                state.progress_current = Some(text);
             }
             WorkerEvent::ExecuteDone(Ok(operation)) => {
                 let moved = operation
@@ -4627,6 +5106,7 @@ fn apply_events(state: &mut AppState, events: Vec<WorkerEvent>) {
                     ),
                 );
                 state.plan = None;
+                state.batch_plan = None;
                 state.job = None;
                 state.cancel = None;
                 state.progress_done = 0;
@@ -4652,6 +5132,64 @@ fn apply_events(state: &mut AppState, events: Vec<WorkerEvent>) {
                     state,
                     LogLevel::Error,
                     &format!("sort execute failed: {err}"),
+                );
+            }
+            WorkerEvent::BatchExecuteDone(Ok(report)) => {
+                let operations = report.operations().count();
+                let errors = report.folder_errors();
+                log_event(
+                    state,
+                    if errors > 0 || report.cancelled {
+                        LogLevel::Warn
+                    } else {
+                        LogLevel::Info
+                    },
+                    &format!(
+                        "batch sort done: folders={} ops={} errors={} cancelled={}",
+                        report.folders.len(),
+                        operations,
+                        errors,
+                        report.cancelled
+                    ),
+                );
+                state.plan = None;
+                state.batch_plan = None;
+                state.job = None;
+                state.cancel = None;
+                state.progress_done = 0;
+                state.progress_total = 0;
+                state.progress_current = None;
+                state.result = Some(format_batch_result(state.language, &report));
+                reload_journal(state);
+                if let Some(op_id) =
+                    report
+                        .folders
+                        .iter()
+                        .rev()
+                        .find_map(|folder| match &folder.outcome {
+                            BatchExecutionOutcome::Executed(operation) => {
+                                Some(operation.id.clone())
+                            }
+                            _ => None,
+                        })
+                {
+                    state.journal_selected_id = Some(op_id);
+                }
+                normalize_journal_selection(state);
+                reset_overview_state(state);
+                reset_search_state(state);
+            }
+            WorkerEvent::BatchExecuteDone(Err(err)) => {
+                state.job = None;
+                state.cancel = None;
+                state.progress_done = 0;
+                state.progress_total = 0;
+                state.progress_current = None;
+                state.result = Some((format_error(state.language, &err), 3));
+                log_event(
+                    state,
+                    LogLevel::Error,
+                    &format!("batch sort execute failed: {err}"),
                 );
             }
             WorkerEvent::UndoDone(Ok(operation)) => {
@@ -5022,6 +5560,59 @@ fn format_operation_result(language: Language, operation: &OperationRecord) -> (
     (text, kind)
 }
 
+fn format_batch_result(language: Language, report: &BatchExecutionReport) -> (String, i32) {
+    let s = Strings::load(language);
+    let mut moved = 0usize;
+    let mut skipped = 0usize;
+    let mut failed = 0usize;
+    let mut any_cancelled = report.cancelled;
+    let mut any_partial = false;
+    for operation in report.operations() {
+        for item in &operation.items {
+            match item.state {
+                ItemState::Moved => moved += 1,
+                ItemState::Skipped => skipped += 1,
+                ItemState::Cancelled => any_cancelled = true,
+                _ => {}
+            }
+            if item.state == ItemState::Failed
+                || item
+                    .attachments
+                    .iter()
+                    .any(|attachment| attachment.state == ItemState::Failed)
+            {
+                failed += 1;
+            }
+        }
+        match operation.status {
+            OperationStatus::Cancelled => any_cancelled = true,
+            OperationStatus::Partial | OperationStatus::Failed => any_partial = true,
+            _ => {}
+        }
+    }
+    failed += report.folder_errors();
+    let folders = report.folders.len();
+    let (key, kind) = if any_cancelled {
+        ("batch_execute_result_cancelled", 2)
+    } else if failed == 0 && !any_partial {
+        ("batch_execute_result_done", 1)
+    } else if moved > 0 {
+        ("batch_execute_result_partial", 2)
+    } else {
+        ("batch_execute_result_failed", 3)
+    };
+    let text = s.format(
+        key,
+        &[
+            ("folders", &folders.to_string()),
+            ("moved", &moved.to_string()),
+            ("skipped", &skipped.to_string()),
+            ("failed", &failed.to_string()),
+        ],
+    );
+    (text, kind)
+}
+
 pub(crate) fn format_size(bytes: u64) -> String {
     if bytes < 1024 {
         return format!("{bytes} B");
@@ -5077,6 +5668,87 @@ struct PlanView {
     total_rows: usize,
 }
 
+fn plan_item_row(
+    item: &PlanItem,
+    plan: &SortPlan,
+    folder: &str,
+    language: Language,
+    s: &Strings,
+) -> PlanRow {
+    let target = item.final_target.as_deref().unwrap_or(&item.target);
+    let kind = if item.kind == EntryKind::Dir {
+        FileType::Folders
+    } else {
+        item.file_type
+    }
+    .folder_name(plan.folder_language)
+    .to_owned();
+    let (mut status, mut tone) = match item.resolution {
+        Resolution::Move => (s.text("plan_move"), 0),
+        Resolution::Rename => (s.text("plan_rename"), 0),
+        Resolution::Overwrite => (s.text("plan_overwrite"), 2),
+        Resolution::Skip => (
+            format!(
+                "{}: {}",
+                s.get("plan_skip"),
+                plan_skip_label(s, item.skip_reason)
+            ),
+            1,
+        ),
+        Resolution::Pending => (s.text("plan_conflict"), 2),
+    };
+    if item.path_protected && item.resolution != Resolution::Skip {
+        status = format!("{status} (PATH)");
+        tone = 2;
+    }
+    let date = match language {
+        Language::Ru => item.date.format("%d.%m.%Y").to_string(),
+        Language::En => item.date.format("%Y-%m-%d").to_string(),
+    };
+    PlanRow {
+        folder: SharedString::from(folder),
+        source: SharedString::from(item.name.clone()),
+        target: SharedString::from(relative_path(&plan.parent, target)),
+        kind: SharedString::from(kind),
+        date: SharedString::from(date),
+        size: SharedString::from(format_size(item.size)),
+        status: SharedString::from(status),
+        tone,
+    }
+}
+
+fn plan_skipped_row(name: &str, reason: SkipReason, folder: &str, s: &Strings) -> PlanRow {
+    PlanRow {
+        folder: SharedString::from(folder),
+        source: SharedString::from(name),
+        target: SharedString::from("—"),
+        kind: SharedString::from("—"),
+        date: SharedString::from("—"),
+        size: SharedString::from("—"),
+        status: SharedString::from(format!(
+            "{}: {}",
+            s.get("plan_skip"),
+            scan_skip_label(s, reason)
+        )),
+        tone: 1,
+    }
+}
+
+fn batch_folder_error_label(s: &Strings, err: &BatchFolderError) -> (String, i32) {
+    match err {
+        BatchFolderError::Blocked { reason, .. } => (
+            format!(
+                "{}{}",
+                s.get("sort_status_blocked"),
+                block_reason_label(s, reason)
+            ),
+            3,
+        ),
+        BatchFolderError::Missing => (s.text("sort_status_missing"), 2),
+        BatchFolderError::Failed(message) => (s.format("error_generic", &[("msg", message)]), 3),
+    }
+}
+
 fn build_plan_view(plan: &SortPlan, language: Language, s: &Strings) -> PlanView {
     let summary = plan.summary();
     let total_rows = plan.items.len() + plan.skipped.len();
@@ -5086,64 +5758,13 @@ fn build_plan_view(plan: &SortPlan, language: Language, s: &Strings) -> PlanView
         if rows.len() >= MAX_PLAN_ROWS {
             break;
         }
-        let target = item.final_target.as_deref().unwrap_or(&item.target);
-        let kind = if item.kind == EntryKind::Dir {
-            FileType::Folders
-        } else {
-            item.file_type
-        }
-        .folder_name(plan.folder_language)
-        .to_owned();
-        let (mut status, mut tone) = match item.resolution {
-            Resolution::Move => (s.text("plan_move"), 0),
-            Resolution::Rename => (s.text("plan_rename"), 0),
-            Resolution::Overwrite => (s.text("plan_overwrite"), 2),
-            Resolution::Skip => (
-                format!(
-                    "{}: {}",
-                    s.get("plan_skip"),
-                    plan_skip_label(s, item.skip_reason)
-                ),
-                1,
-            ),
-            Resolution::Pending => (s.text("plan_conflict"), 2),
-        };
-        if item.path_protected && item.resolution != Resolution::Skip {
-            status = format!("{status} (PATH)");
-            tone = 2;
-        }
-        let date = match language {
-            Language::Ru => item.date.format("%d.%m.%Y").to_string(),
-            Language::En => item.date.format("%Y-%m-%d").to_string(),
-        };
-        rows.push(PlanRow {
-            source: SharedString::from(item.name.clone()),
-            target: SharedString::from(relative_path(&plan.parent, target)),
-            kind: SharedString::from(kind),
-            date: SharedString::from(date),
-            size: SharedString::from(format_size(item.size)),
-            status: SharedString::from(status),
-            tone,
-        });
+        rows.push(plan_item_row(item, plan, "", language, s));
     }
-
     for skipped in &plan.skipped {
         if rows.len() >= MAX_PLAN_ROWS {
             break;
         }
-        rows.push(PlanRow {
-            source: SharedString::from(skipped.name.clone()),
-            target: SharedString::from("—"),
-            kind: SharedString::from("—"),
-            date: SharedString::from("—"),
-            size: SharedString::from("—"),
-            status: SharedString::from(format!(
-                "{}: {}",
-                s.get("plan_skip"),
-                scan_skip_label(s, skipped.reason)
-            )),
-            tone: 1,
-        });
+        rows.push(plan_skipped_row(&skipped.name, skipped.reason, "", s));
     }
 
     let pending = plan
@@ -5180,6 +5801,164 @@ fn build_plan_view(plan: &SortPlan, language: Language, s: &Strings) -> PlanView
         path_warning,
         total_rows,
     }
+}
+
+fn build_batch_plan_view(plan: &BatchSortPlan, language: Language, s: &Strings) -> PlanView {
+    let summary = plan.summary();
+    let folders: Vec<PathBuf> = plan
+        .entries
+        .iter()
+        .map(|entry| entry.folder.clone())
+        .collect();
+    let labels = unique_folder_labels(&folders);
+    let mut total_rows = 0usize;
+    for entry in &plan.entries {
+        match &entry.result {
+            Ok(folder_plan) => {
+                total_rows += folder_plan.items.len() + folder_plan.skipped.len();
+            }
+            Err(_) => total_rows += 1,
+        }
+    }
+    let mut rows = Vec::new();
+    for (index, entry) in plan.entries.iter().enumerate() {
+        let folder = labels
+            .get(index)
+            .cloned()
+            .unwrap_or_else(|| folder_label(&entry.folder));
+        match &entry.result {
+            Ok(folder_plan) => {
+                for item in &folder_plan.items {
+                    if rows.len() >= MAX_PLAN_ROWS {
+                        break;
+                    }
+                    rows.push(plan_item_row(item, folder_plan, &folder, language, s));
+                }
+                for skipped in &folder_plan.skipped {
+                    if rows.len() >= MAX_PLAN_ROWS {
+                        break;
+                    }
+                    rows.push(plan_skipped_row(&skipped.name, skipped.reason, &folder, s));
+                }
+            }
+            Err(err) => {
+                if rows.len() < MAX_PLAN_ROWS {
+                    let (status, tone) = batch_folder_error_label(s, err);
+                    rows.push(PlanRow {
+                        folder: SharedString::from(folder),
+                        source: SharedString::from("—"),
+                        target: SharedString::from("—"),
+                        kind: SharedString::from("—"),
+                        date: SharedString::from("—"),
+                        size: SharedString::from("—"),
+                        status: SharedString::from(status),
+                        tone,
+                    });
+                }
+            }
+        }
+    }
+
+    let pending = plan
+        .first_pending_conflict()
+        .and_then(|(folder_index, item_index)| {
+            let entry = plan.entries.get(folder_index)?;
+            let folder_plan = entry.result.as_ref().ok()?;
+            let item = folder_plan.items.get(item_index)?;
+            let folder = labels
+                .get(folder_index)
+                .cloned()
+                .unwrap_or_else(|| folder_label(&entry.folder));
+            Some((
+                format!("{folder}/{}", item.name),
+                relative_path(&folder_plan.parent, &item.target),
+            ))
+        });
+
+    let path_warning = {
+        let warning_items = plan.path_warning_items();
+        if warning_items.is_empty() {
+            None
+        } else {
+            let mut names: Vec<String> = Vec::new();
+            for (folder_index, item) in warning_items {
+                let folder = labels.get(folder_index).map(String::as_str).unwrap_or("");
+                let name = if folder.is_empty() {
+                    item.name.clone()
+                } else {
+                    format!("{folder}/{}", item.name)
+                };
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+            let total = names.len();
+            names.truncate(5);
+            let mut list = names.join(", ");
+            if total > 5 {
+                list.push_str(", …");
+            }
+            Some(s.format("plan_path_warning", &[("names", &list)]))
+        }
+    };
+
+    PlanView {
+        rows,
+        summary,
+        pending,
+        path_warning,
+        total_rows,
+    }
+}
+
+fn build_batch_folder_rows(
+    state: &AppState,
+    folders: &[PathBuf],
+    s: &Strings,
+) -> Vec<BatchFolderRow> {
+    folders
+        .iter()
+        .map(|folder| {
+            let key = path_key(folder);
+            let selected = state.batch_selected.contains(&key);
+            let mut note = String::new();
+            let mut tone = 0;
+            if state.batch_mode {
+                if let Some(entry) = state.batch_plan.as_ref().and_then(|plan| {
+                    plan.entries
+                        .iter()
+                        .find(|entry| path_key(&entry.folder) == key)
+                }) {
+                    match &entry.result {
+                        Ok(folder_plan) => {
+                            let summary = folder_plan.summary();
+                            note =
+                                format!("{}: {}", s.get("sort_summary_to_move"), summary.to_move);
+                            if summary.conflicts_total > 0 {
+                                note.push_str(&format!(
+                                    " · {}: {}",
+                                    s.get("sort_summary_conflicts"),
+                                    summary.conflicts_total
+                                ));
+                            }
+                            tone = if summary.conflicts_pending > 0 { 2 } else { 0 };
+                        }
+                        Err(err) => {
+                            let (text, error_tone) = batch_folder_error_label(s, err);
+                            note = text;
+                            tone = error_tone;
+                        }
+                    }
+                }
+            }
+            BatchFolderRow {
+                path: SharedString::from(folder.to_string_lossy().into_owned()),
+                selected,
+                note: SharedString::from(note),
+                tone,
+            }
+        })
+        .collect()
 }
 
 fn build_group_chip_rows(
@@ -5269,6 +6048,20 @@ fn refresh_all(app: &AppWindow, state: &AppState) {
             .unwrap_or_default(),
     ));
     app.set_has_selection(state.selected.is_some());
+    app.set_batch_mode(state.batch_mode);
+    let selected_batch = selected_batch_folders(state);
+    let batch_selected_count = selected_batch.len();
+    let folder_total = folders.len();
+    app.set_batch_folder_rows(ModelRc::new(VecModel::from(build_batch_folder_rows(
+        state, &folders, &s,
+    ))));
+    app.set_batch_selected_text(SharedString::from(s.format(
+        "sort_batch_selected",
+        &[
+            ("selected", &batch_selected_count.to_string()),
+            ("total", &folder_total.to_string()),
+        ],
+    )));
     app.set_policy_items(ModelRc::new(VecModel::from(policy_labels(state.language))));
 
     let busy = state.job.is_some();
@@ -5277,14 +6070,47 @@ fn refresh_all(app: &AppWindow, state: &AppState) {
     app.set_can_cancel(busy);
 
     let mut guard_ok = false;
-    let mut selected_policy = ConflictPolicy::Ask;
-    let (status_text, status_kind) = if let Some(path) = &state.selected {
-        let settings = state
-            .config
-            .folder(path)
-            .cloned()
-            .unwrap_or_else(|| FolderSettings::new(path));
-        selected_policy = settings.conflict_policy;
+    let selected_policy = state
+        .selected
+        .as_ref()
+        .and_then(|path| state.config.folder(path))
+        .map(|settings| settings.conflict_policy)
+        .unwrap_or(ConflictPolicy::Ask);
+    let (status_text, status_kind) = if state.batch_mode {
+        if busy {
+            (s.text("sort_status_busy"), 1)
+        } else if let Some(batch_plan) = &state.batch_plan {
+            (
+                s.format(
+                    "sort_batch_status_plan",
+                    &[
+                        ("ready", &batch_plan.ready_folders().to_string()),
+                        ("total", &batch_plan.entries.len().to_string()),
+                        ("failed", &batch_plan.failed_folders().to_string()),
+                    ],
+                ),
+                if batch_plan.failed_folders() > 0
+                    || batch_plan.pending_conflicts() > 0
+                    || batch_plan.has_pending_path_warning()
+                {
+                    2
+                } else {
+                    1
+                },
+            )
+        } else {
+            (
+                s.format(
+                    "sort_batch_status",
+                    &[
+                        ("selected", &batch_selected_count.to_string()),
+                        ("total", &folder_total.to_string()),
+                    ],
+                ),
+                if batch_selected_count > 0 { 1 } else { 2 },
+            )
+        }
+    } else if let Some(path) = &state.selected {
         match state.guard.check(path) {
             Err(block) => (
                 format!(
@@ -5307,7 +6133,23 @@ fn refresh_all(app: &AppWindow, state: &AppState) {
     app.set_policy_index(policy_index(selected_policy));
     app.set_folder_status(SharedString::from(status_text));
     app.set_folder_status_kind(status_kind);
-    let admin_warning_text = if guard_ok {
+    let admin_warning_text = if state.batch_mode {
+        if busy {
+            String::new()
+        } else {
+            let home = user_home_dir();
+            let any_outside = selected_batch.iter().any(|path| {
+                state.guard.check(path).is_ok()
+                    && path.is_dir()
+                    && is_outside_profile(path, home.as_deref())
+            });
+            if any_outside {
+                s.text("admin_rights_warning")
+            } else {
+                String::new()
+            }
+        }
+    } else if guard_ok {
         let home = user_home_dir();
         state
             .selected
@@ -5320,10 +6162,17 @@ fn refresh_all(app: &AppWindow, state: &AppState) {
     };
     app.set_admin_warning_text(SharedString::from(admin_warning_text));
 
-    let plan_view = state
-        .plan
-        .as_ref()
-        .map(|plan| build_plan_view(plan, state.language, &s));
+    let plan_view = if state.batch_mode {
+        state
+            .batch_plan
+            .as_ref()
+            .map(|plan| build_batch_plan_view(plan, state.language, &s))
+    } else {
+        state
+            .plan
+            .as_ref()
+            .map(|plan| build_plan_view(plan, state.language, &s))
+    };
     let (rows, summary, pending, path_warning, total_rows, has_plan) = match plan_view {
         Some(view) => (
             view.rows,
@@ -5346,6 +6195,22 @@ fn refresh_all(app: &AppWindow, state: &AppState) {
     } else {
         String::new()
     }));
+    let empty_plan_text = if state.batch_mode {
+        if folders.is_empty() {
+            s.text("sort_empty_folders")
+        } else if batch_selected_count == 0 {
+            s.text("sort_batch_empty_selection")
+        } else if state.batch_plan.is_some() {
+            s.text("sort_empty_plan")
+        } else {
+            s.text("sort_batch_empty_plan")
+        }
+    } else if state.selected.is_some() {
+        s.text("sort_empty_plan")
+    } else {
+        s.text("sort_empty_folders")
+    };
+    app.set_empty_plan_text(SharedString::from(empty_plan_text));
     app.set_summary_to_move_text(SharedString::from(format!(
         "{}: {}",
         s.get("sort_summary_to_move"),
@@ -5389,22 +6254,44 @@ fn refresh_all(app: &AppWindow, state: &AppState) {
     }
 
     let analyze_label = if busy && state.job == Some(JobKind::Analyze) {
-        s.text("sort_analyzing")
+        if state.batch_mode {
+            s.text("sort_batch_analyzing")
+        } else {
+            s.text("sort_analyzing")
+        }
     } else if has_plan {
         s.text("sort_reanalyze")
+    } else if state.batch_mode {
+        s.format(
+            "sort_batch_analyze_count",
+            &[("n", &batch_selected_count.to_string())],
+        )
     } else {
         s.text("sort_analyze")
     };
     app.set_analyze_label(SharedString::from(analyze_label));
-    app.set_can_analyze(!busy && guard_ok);
-    app.set_can_execute(
+    let can_analyze = if state.batch_mode {
+        !busy && batch_selected_count > 0
+    } else {
+        !busy && guard_ok
+    };
+    app.set_can_analyze(can_analyze);
+    let can_execute = if state.batch_mode {
+        !busy
+            && state.batch_plan.is_some()
+            && has_plan
+            && summary.conflicts_pending == 0
+            && !pending_path_warning
+            && summary.to_move > 0
+    } else {
         !busy
             && guard_ok
             && has_plan
             && summary.conflicts_pending == 0
             && !pending_path_warning
-            && summary.to_move > 0,
-    );
+            && summary.to_move > 0
+    };
+    app.set_can_execute(can_execute);
 
     let progress = if busy && state.progress_total > 0 {
         (state.progress_done as f32 / state.progress_total as f32).clamp(0.0, 1.0)
@@ -5419,7 +6306,11 @@ fn refresh_all(app: &AppWindow, state: &AppState) {
                 state.progress_done, state.progress_total, current
             )
         } else if state.job == Some(JobKind::Analyze) {
-            s.text("sort_analyzing")
+            if state.batch_mode {
+                s.text("sort_batch_analyzing")
+            } else {
+                s.text("sort_analyzing")
+            }
         } else if state.job == Some(JobKind::Undo) {
             s.text("undo_running")
         } else {
@@ -6531,5 +7422,51 @@ mod theme_tests {
         assert!(resolve_dark(Theme::Dark, false));
         assert!(resolve_dark(Theme::System, true));
         assert!(!resolve_dark(Theme::System, false));
+    }
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+    use sorter_core::batch::BatchFolderExecution;
+
+    #[test]
+    fn folder_labels_disambiguate_duplicates() {
+        let folders = vec![
+            PathBuf::from("D:/Work/Downloads"),
+            PathBuf::from("D:/Home/Documents"),
+            PathBuf::from("D:/Other/Downloads"),
+        ];
+        let labels = unique_folder_labels(&folders);
+        assert_eq!(labels[0], "D:/Work/Downloads");
+        assert_eq!(labels[1], "Documents");
+        assert_eq!(labels[2], "D:/Other/Downloads");
+        assert_eq!(folder_label(Path::new("D:/Downloads")), "Downloads");
+    }
+
+    #[test]
+    fn batch_result_distinguishes_failure_and_cancellation() {
+        let failed = BatchExecutionReport {
+            folders: vec![BatchFolderExecution {
+                folder: PathBuf::from("D:/Downloads"),
+                outcome: BatchExecutionOutcome::PlanFailed(BatchFolderError::Missing),
+            }],
+            cancelled: false,
+        };
+        let (text, kind) = format_batch_result(Language::En, &failed);
+        assert_eq!(kind, 3);
+        assert!(text.contains("1 folders"), "{text}");
+        assert!(text.contains("errors 1"), "{text}");
+
+        let cancelled = BatchExecutionReport {
+            folders: vec![BatchFolderExecution {
+                folder: PathBuf::from("D:/Downloads"),
+                outcome: BatchExecutionOutcome::Cancelled,
+            }],
+            cancelled: true,
+        };
+        let (text, kind) = format_batch_result(Language::En, &cancelled);
+        assert_eq!(kind, 2);
+        assert!(text.contains("cancelled"), "{text}");
     }
 }

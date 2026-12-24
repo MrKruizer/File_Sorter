@@ -7,7 +7,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
-use sorter_core::config::{ConflictPolicy, FolderSettings};
+use sorter_core::batch::{build_batch_plan, execute_batch_plan};
+use sorter_core::config::{AppConfig, ConflictPolicy, FolderSettings};
 use sorter_core::error::CoreError;
 use sorter_core::execute::execute_plan;
 use sorter_core::journal::{ItemState, Journal, OperationKind, OperationStatus};
@@ -257,4 +258,68 @@ fn path_guard_blocks_system_and_app_data_directories() {
     {
         assert!(guard.check(Path::new("/etc")).is_err());
     }
+}
+
+#[test]
+fn batch_sort_in_temp_creates_separate_journal_entries_and_undoes_each_folder() {
+    let (temp, root, data, guard, _settings) = temp_workspace();
+    let second = temp.path().join("Downloads2");
+    write_file(&root.join("first.txt"), "first body");
+    write_file(&second.join("second.txt"), "second body");
+
+    let mut config = AppConfig::default();
+    config.ensure_folder(&root).conflict_policy = ConflictPolicy::Rename;
+    config.ensure_folder(&second).conflict_policy = ConflictPolicy::Rename;
+    let batch = build_batch_plan(&[root.clone(), second.clone()], &config, &guard)
+        .expect("build batch plan");
+    assert_eq!(batch.ready_folders(), 2);
+    assert_eq!(batch.summary().to_move, 2);
+    assert_eq!(batch.pending_conflicts(), 0);
+    assert!(!batch.has_pending_path_warning());
+
+    let report = execute_batch_plan(&batch, &data, &guard, &AtomicBool::new(false), &mut |_| {})
+        .expect("execute batch");
+    assert_eq!(report.executed_folders(), 2);
+    assert!(!report.cancelled);
+    let operations: Vec<_> = report.operations().cloned().collect();
+    assert_eq!(operations.len(), 2);
+    assert_ne!(operations[0].id, operations[1].id);
+    assert_eq!(
+        operations[0].parent,
+        sorter_core::paths::normalize_path(&root)
+    );
+    assert_eq!(
+        operations[1].parent,
+        sorter_core::paths::normalize_path(&second)
+    );
+    assert_eq!(
+        Journal::new(&data)
+            .list_operations()
+            .expect("journal list")
+            .len(),
+        2
+    );
+    assert!(!root.join("first.txt").exists());
+    assert!(!second.join("second.txt").exists());
+
+    undo_operation(
+        &operations[0].id,
+        &data,
+        &AtomicBool::new(false),
+        &mut |_| {},
+    )
+    .expect("undo first folder");
+    assert_eq!(read_file(&root.join("first.txt")), "first body");
+    assert!(
+        !second.join("second.txt").exists(),
+        "undo of one folder must be independent from the other folder"
+    );
+    undo_operation(
+        &operations[1].id,
+        &data,
+        &AtomicBool::new(false),
+        &mut |_| {},
+    )
+    .expect("undo second folder");
+    assert_eq!(read_file(&second.join("second.txt")), "second body");
 }

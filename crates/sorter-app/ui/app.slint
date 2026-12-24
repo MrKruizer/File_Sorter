@@ -34,12 +34,20 @@ export global AppPalette {
 }
 
 struct PlanRow {
+    folder: string,
     source: string,
     target: string,
     kind: string,
     date: string,
     size: string,
     status: string,
+    tone: int,
+}
+
+struct BatchFolderRow {
+    path: string,
+    selected: bool,
+    note: string,
     tone: int,
 }
 
@@ -396,6 +404,7 @@ export component AppWindow inherits Window {
     in property <string> t-sort-cancel;
     in property <string> t-sort-policy;
     in property <string> t-sort-summary;
+    in property <string> t-sort-col-folder;
     in property <string> t-sort-col-source;
     in property <string> t-sort-col-target;
     in property <string> t-sort-col-kind;
@@ -410,6 +419,10 @@ export component AppWindow inherits Window {
     in property <string> t-sort-skip;
     in property <string> t-sort-overwrite;
     in property <string> t-sort-apply-all;
+    in property <string> t-sort-batch;
+    in property <string> t-sort-batch-title;
+    in property <string> t-sort-batch-all;
+    in property <string> t-sort-batch-none;
 
     // Overview tab i18n
     in property <string> t-overview-refresh;
@@ -548,6 +561,10 @@ export component AppWindow inherits Window {
     in-out property <int> policy-index: 0;
     in property <[string]> policy-items;
     in property <bool> has-selection;
+    in property <bool> batch-mode: false;
+    in property <[BatchFolderRow]> batch-folder-rows;
+    in property <string> batch-selected-text;
+    in property <string> empty-plan-text;
     in property <bool> busy;
     in property <bool> can-analyze;
     in property <bool> can-execute;
@@ -744,6 +761,9 @@ export component AppWindow inherits Window {
     callback toggle-language();
     callback folder-selected(int);
     callback add-folder(string);
+    callback batch-toggle();
+    callback batch-folder-toggled(int);
+    callback batch-select-all(bool);
     callback policy-selected(int);
     callback analyze();
     callback execute();
@@ -834,6 +854,26 @@ export component AppWindow inherits Window {
         // Russian layout maps F/Z/O to а/я/щ).
         key-pressed(event) => {
             if (event.modifiers.control) {
+                if (event.text == "1" || event.text == "\u{0011}") {
+                    root.tab-selected(0);
+                    return accept;
+                }
+                if (event.text == "2" || event.text == "\u{0012}") {
+                    root.tab-selected(1);
+                    return accept;
+                }
+                if (event.text == "3" || event.text == "\u{0013}") {
+                    root.tab-selected(2);
+                    return accept;
+                }
+                if (event.text == "4" || event.text == "\u{0014}") {
+                    root.tab-selected(3);
+                    return accept;
+                }
+                if (event.text == "5" || event.text == "\u{0015}") {
+                    root.tab-selected(4);
+                    return accept;
+                }
                 if (event.text == "\u{0006}" || event.text == "f" || event.text == "F"
                     || event.text == "а" || event.text == "А") {
                     root.search-submode-selected(0);
@@ -869,63 +909,6 @@ export component AppWindow inherits Window {
                 return accept;
             }
             reject
-        }
-
-        KeyBinding {
-            keys: @keys(Control + "1");
-            activated => { root.tab-selected(0); }
-        }
-        KeyBinding {
-            keys: @keys(Control + "2");
-            activated => { root.tab-selected(1); }
-        }
-        KeyBinding {
-            keys: @keys(Control + "3");
-            activated => { root.tab-selected(2); }
-        }
-        KeyBinding {
-            keys: @keys(Control + "4");
-            activated => { root.tab-selected(3); }
-        }
-        KeyBinding {
-            keys: @keys(Control + "5");
-            activated => { root.tab-selected(4); }
-        }
-        KeyBinding {
-            keys: @keys(Control + F);
-            activated => {
-                root.search-submode-selected(0);
-                root.tab-selected(2);
-                root.search-focus-pending = true;
-            }
-        }
-        KeyBinding {
-            keys: @keys(F5);
-            activated => { root.shortcut-refresh(); }
-        }
-        KeyBinding {
-            keys: @keys(Control + Z);
-            activated => { root.shortcut-undo(); }
-        }
-        KeyBinding {
-            keys: @keys(Control + O);
-            activated => {
-                root.tab-selected(0);
-                root.browse-folder();
-            }
-        }
-        KeyBinding {
-            keys: @keys(Escape);
-            activated => {
-                if root.confirm-visible {
-                    root.confirm-visible = false;
-                    root.confirm-dismiss();
-                } else {
-                    root.folders-open = false;
-                    root.search-type-open = false;
-                    root.journal-filter-open = false;
-                }
-            }
         }
 
         Rectangle {
@@ -1102,7 +1085,7 @@ export component AppWindow inherits Window {
 
                             SmallButton {
                                 label: root.analyze-label;
-                                width: 132px;
+                                width: root.batch-mode ? 176px : 132px;
                                 primary: root.can-analyze;
                                 active: root.can-analyze;
                                 clicked => {
@@ -1181,6 +1164,16 @@ export component AppWindow inherits Window {
                                 overflow: elide;
                             }
 
+                            SmallButton {
+                                label: root.t-sort-batch;
+                                width: 112px;
+                                primary: root.batch-mode;
+                                active: root.folders-enabled && (root.folder-items.length > 1 || root.batch-mode);
+                                clicked => {
+                                    root.batch-toggle();
+                                }
+                            }
+
                             Text {
                                 text: root.t-sort-policy;
                                 color: AppPalette.muted;
@@ -1190,11 +1183,140 @@ export component AppWindow inherits Window {
                             for p[idx] in root.policy-items : SmallButton {
                                 label: p;
                                 width: 104px;
-                                active: root.folders-enabled && root.has-selection;
+                                active: root.folders-enabled && root.has-selection && !root.batch-mode;
                                 primary: root.policy-index == idx;
                                 clicked => {
                                     root.policy-index = idx;
                                     root.policy-selected(idx);
+                                }
+                            }
+                        }
+
+                        // Batch folder selection and per-folder analysis status
+                        if root.batch-mode : Rectangle {
+                            horizontal-stretch: 1;
+                            height: 138px;
+                            background: AppPalette.surface;
+                            border-radius: 6px;
+                            border-width: 1px;
+                            border-color: AppPalette.border;
+
+                            VerticalLayout {
+                                width: parent.width;
+                                padding: 8px;
+                                spacing: 6px;
+                                alignment: start;
+
+                                HorizontalLayout {
+                                    width: parent.width;
+                                    spacing: 8px;
+
+                                    Text {
+                                        text: root.t-sort-batch-title;
+                                        color: AppPalette.text;
+                                        font-size: 13px;
+                                        font-weight: 600;
+                                        horizontal-stretch: 1;
+                                        horizontal-alignment: left;
+                                        overflow: elide;
+                                    }
+
+                                    Text {
+                                        text: root.batch-selected-text;
+                                        color: AppPalette.muted;
+                                        font-size: 12px;
+                                        overflow: elide;
+                                    }
+
+                                    SmallButton {
+                                        label: root.t-sort-batch-all;
+                                        width: 84px;
+                                        active: root.folders-enabled && root.batch-folder-rows.length > 0;
+                                        clicked => {
+                                            root.batch-select-all(true);
+                                        }
+                                    }
+
+                                    SmallButton {
+                                        label: root.t-sort-batch-none;
+                                        width: 84px;
+                                        active: root.folders-enabled && root.batch-folder-rows.length > 0;
+                                        clicked => {
+                                            root.batch-select-all(false);
+                                        }
+                                    }
+                                }
+
+                                ScrollView {
+                                    width: parent.width;
+                                    height: 84px;
+
+                                    VerticalLayout {
+                                        width: 100%;
+                                        spacing: 2px;
+                                        alignment: start;
+
+                                        for row[idx] in root.batch-folder-rows : Rectangle {
+                                            width: 100%;
+                                            height: 26px;
+                                            border-radius: 4px;
+                                            background: row.selected ? AppPalette.accent-soft : transparent;
+
+                                            HorizontalLayout {
+                                                width: parent.width;
+                                                padding-left: 6px;
+                                                padding-right: 6px;
+                                                spacing: 8px;
+
+                                                Rectangle {
+                                                    width: 16px;
+                                                    height: 16px;
+                                                    border-radius: 3px;
+                                                    border-width: 1px;
+                                                    border-color: row.selected ? AppPalette.accent : AppPalette.border;
+                                                    background: row.selected ? AppPalette.accent : AppPalette.surface;
+
+                                                    if row.selected : Text {
+                                                        width: parent.width;
+                                                        height: parent.height;
+                                                        text: "✓";
+                                                        color: AppPalette.on-accent;
+                                                        font-size: 11px;
+                                                        font-weight: 600;
+                                                        horizontal-alignment: center;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
+
+                                                Text {
+                                                    text: row.path;
+                                                    horizontal-stretch: 1;
+                                                    color: AppPalette.text;
+                                                    font-size: 12px;
+                                                    vertical-alignment: center;
+                                                    overflow: elide;
+                                                }
+
+                                                if row.note != "" : Text {
+                                                    text: row.note;
+                                                    width: 230px;
+                                                    color: row.tone == 2 ? AppPalette.warning : (row.tone == 3 ? AppPalette.danger : AppPalette.muted);
+                                                    font-size: 12px;
+                                                    horizontal-alignment: right;
+                                                    vertical-alignment: center;
+                                                    overflow: elide;
+                                                }
+                                            }
+
+                                            TouchArea {
+                                                enabled: root.folders-enabled;
+                                                mouse-cursor: pointer;
+                                                clicked => {
+                                                    root.batch-folder-toggled(idx);
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1363,7 +1485,7 @@ export component AppWindow inherits Window {
                                 border-color: AppPalette.border;
 
                                 if root.plan-rows.length == 0 : Text {
-                                    text: root.has-selection ? root.t-sort-empty-plan : root.t-sort-empty-folders;
+                                    text: root.empty-plan-text;
                                     color: AppPalette.muted;
                                     font-size: 14px;
                                     wrap: word-wrap;
@@ -1378,7 +1500,7 @@ export component AppWindow inherits Window {
                                     height: 100%;
 
                                     VerticalLayout {
-                                        width: 760px;
+                                        width: root.batch-mode ? 860px : 760px;
                                         spacing: 0;
                                         alignment: start;
 
@@ -1392,12 +1514,13 @@ export component AppWindow inherits Window {
                                                 spacing: 6px;
                                                 alignment: center;
 
-                                                Text { text: root.t-sort-col-source; width: 150px; color: AppPalette.muted; font-size: 12px; font-weight: 600; overflow: elide; }
-                                                Text { text: root.t-sort-col-target; width: 210px; color: AppPalette.muted; font-size: 12px; font-weight: 600; overflow: elide; }
-                                                Text { text: root.t-sort-col-kind; width: 88px; color: AppPalette.muted; font-size: 12px; font-weight: 600; overflow: elide; }
+                                                if root.batch-mode : Text { text: root.t-sort-col-folder; width: 130px; color: AppPalette.muted; font-size: 12px; font-weight: 600; overflow: elide; }
+                                                Text { text: root.t-sort-col-source; width: root.batch-mode ? 120px : 150px; color: AppPalette.muted; font-size: 12px; font-weight: 600; overflow: elide; }
+                                                Text { text: root.t-sort-col-target; width: root.batch-mode ? 170px : 210px; color: AppPalette.muted; font-size: 12px; font-weight: 600; overflow: elide; }
+                                                Text { text: root.t-sort-col-kind; width: root.batch-mode ? 76px : 88px; color: AppPalette.muted; font-size: 12px; font-weight: 600; overflow: elide; }
                                                 Text { text: root.t-sort-col-date; width: 76px; color: AppPalette.muted; font-size: 12px; font-weight: 600; overflow: elide; }
                                                 Text { text: root.t-sort-col-size; width: 64px; color: AppPalette.muted; font-size: 12px; font-weight: 600; overflow: elide; }
-                                                Text { text: root.t-sort-col-status; width: 110px; color: AppPalette.muted; font-size: 12px; font-weight: 600; overflow: elide; }
+                                                Text { text: root.t-sort-col-status; width: root.batch-mode ? 150px : 110px; color: AppPalette.muted; font-size: 12px; font-weight: 600; overflow: elide; }
                                             }
                                         }
 
@@ -1411,14 +1534,15 @@ export component AppWindow inherits Window {
                                                 spacing: 6px;
                                                 alignment: center;
 
-                                                Text { text: row.source; width: 150px; color: AppPalette.text; font-size: 12px; overflow: elide; }
-                                                Text { text: row.target; width: 210px; color: AppPalette.muted; font-size: 12px; overflow: elide; }
-                                                Text { text: row.kind; width: 88px; color: AppPalette.muted; font-size: 12px; overflow: elide; }
+                                                if root.batch-mode : Text { text: row.folder; width: 130px; color: AppPalette.text; font-size: 12px; font-weight: 600; overflow: elide; }
+                                                Text { text: row.source; width: root.batch-mode ? 120px : 150px; color: AppPalette.text; font-size: 12px; overflow: elide; }
+                                                Text { text: row.target; width: root.batch-mode ? 170px : 210px; color: AppPalette.muted; font-size: 12px; overflow: elide; }
+                                                Text { text: row.kind; width: root.batch-mode ? 76px : 88px; color: AppPalette.muted; font-size: 12px; overflow: elide; }
                                                 Text { text: row.date; width: 76px; color: AppPalette.muted; font-size: 12px; overflow: elide; }
                                                 Text { text: row.size; width: 64px; color: AppPalette.muted; font-size: 12px; overflow: elide; }
                                                 Text {
                                                     text: row.status;
-                                                    width: 110px;
+                                                    width: root.batch-mode ? 150px : 110px;
                                                     color: row.tone == 2 ? AppPalette.warning : (row.tone == 3 ? AppPalette.danger : (row.tone == 1 ? AppPalette.subtle : AppPalette.success));
                                                     font-size: 12px;
                                                     overflow: elide;
@@ -1441,34 +1565,46 @@ export component AppWindow inherits Window {
                                     padding: 12px;
                                     spacing: 8px;
 
-                                    Text {
-                                        text: root.t-sort-summary;
-                                        color: AppPalette.text;
-                                        font-size: 16px;
-                                        font-weight: 600;
-                                    }
-
-                                    Text { text: root.summary-to-move-text; color: AppPalette.success; font-size: 13px; font-weight: 600; }
-                                    Text { text: root.summary-skipped-text; color: AppPalette.muted; font-size: 13px; }
-                                    Text { text: root.summary-conflicts-text; color: AppPalette.text; font-size: 13px; }
-                                    Text { text: root.summary-pending-text; color: root.has-pending-conflict ? AppPalette.warning : AppPalette.muted; font-size: 13px; }
-                                    Text { text: root.summary-bytes-text; color: AppPalette.muted; font-size: 13px; }
-                                    Text { text: root.plan-note; color: AppPalette.subtle; font-size: 12px; wrap: word-wrap; }
-
-                                    Rectangle {
-                                        height: 1px;
-                                        background: AppPalette.separator;
-                                    }
-
-                                    Text {
-                                        text: root.t-only-move;
-                                        color: AppPalette.success;
-                                        font-size: 12px;
-                                        wrap: word-wrap;
-                                    }
-
                                     Rectangle {
                                         vertical-stretch: 1;
+                                        width: 100%;
+
+                                        ScrollView {
+                                            width: 100%;
+                                            height: 100%;
+
+                                            VerticalLayout {
+                                                width: 100%;
+                                                spacing: 8px;
+                                                alignment: start;
+
+                                                Text {
+                                                    text: root.t-sort-summary;
+                                                    color: AppPalette.text;
+                                                    font-size: 16px;
+                                                    font-weight: 600;
+                                                }
+
+                                                Text { text: root.summary-to-move-text; color: AppPalette.success; font-size: 13px; font-weight: 600; }
+                                                Text { text: root.summary-skipped-text; color: AppPalette.muted; font-size: 13px; }
+                                                Text { text: root.summary-conflicts-text; color: AppPalette.text; font-size: 13px; }
+                                                Text { text: root.summary-pending-text; color: root.has-pending-conflict ? AppPalette.warning : AppPalette.muted; font-size: 13px; }
+                                                Text { text: root.summary-bytes-text; color: AppPalette.muted; font-size: 13px; }
+                                                Text { text: root.plan-note; color: AppPalette.subtle; font-size: 12px; wrap: word-wrap; }
+
+                                                Rectangle {
+                                                    height: 1px;
+                                                    background: AppPalette.separator;
+                                                }
+
+                                                Text {
+                                                    text: root.t-only-move;
+                                                    color: AppPalette.success;
+                                                    font-size: 12px;
+                                                    wrap: word-wrap;
+                                                }
+                                            }
+                                        }
                                     }
 
                                     SmallButton {

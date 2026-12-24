@@ -20,8 +20,8 @@ use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 use crate::i18n::{apply_language, Language, Strings};
 use crate::{
-    AppPalette, AppWindow, DuplicateRow, JournalItemRow, JournalRow, OverviewChip, OverviewDayRow,
-    OverviewTreeRow, PlanRow, SearchRow,
+    AppPalette, AppWindow, BatchFolderRow, DuplicateRow, JournalItemRow, JournalRow, OverviewChip,
+    OverviewDayRow, OverviewTreeRow, PlanRow, SearchRow,
 };
 
 const SNAPSHOT_WIDTH: u32 = 1200;
@@ -77,6 +77,7 @@ fn build_sort_scene(app: &AppWindow, s: &Strings) {
     app.set_can_execute(true);
     app.set_plan_rows(model(vec![
         PlanRow {
+            folder: "".into(),
             source: "Отчёт за квартал.pdf".into(),
             target: "2026/12/21/PDF/Отчёт за квартал.pdf".into(),
             kind: "PDF".into(),
@@ -86,6 +87,7 @@ fn build_sort_scene(app: &AppWindow, s: &Strings) {
             tone: 0,
         },
         PlanRow {
+            folder: "".into(),
             source: "photo_2026.jpg".into(),
             target: "2026/12/21/Фото/photo_2026.jpg".into(),
             kind: "Фото".into(),
@@ -95,6 +97,7 @@ fn build_sort_scene(app: &AppWindow, s: &Strings) {
             tone: 0,
         },
         PlanRow {
+            folder: "".into(),
             source: "Проект".into(),
             target: "2026/12/21/Папки/Проект".into(),
             kind: "Папки".into(),
@@ -104,6 +107,7 @@ fn build_sort_scene(app: &AppWindow, s: &Strings) {
             tone: 0,
         },
         PlanRow {
+            folder: "".into(),
             source: "~$report.docx".into(),
             target: "2026/12/21/Документы/~$report.docx".into(),
             kind: "Документы".into(),
@@ -113,6 +117,7 @@ fn build_sort_scene(app: &AppWindow, s: &Strings) {
             tone: 0,
         },
         PlanRow {
+            folder: "".into(),
             source: "desktop.ini".into(),
             target: "—".into(),
             kind: "—".into(),
@@ -127,6 +132,98 @@ fn build_sort_scene(app: &AppWindow, s: &Strings) {
     app.set_summary_conflicts_text(format!("{}: 0", s.get("sort_summary_conflicts")).into());
     app.set_summary_pending_text(format!("{}: 0", s.get("sort_summary_pending")).into());
     app.set_summary_bytes_text(format!("{}: 17,7 МБ", s.get("sort_summary_bytes")).into());
+    app.set_plan_note("".into());
+}
+
+fn build_batch_sort_scene(app: &AppWindow, s: &Strings) {
+    app.set_active_tab(0);
+    app.set_folder_items(strings(&["D:/Downloads", "D:/Documents", "D:/Archive"]));
+    app.set_selected_folder_text("D:/Downloads".into());
+    app.set_has_selection(true);
+    app.set_batch_mode(true);
+    app.set_batch_folder_rows(model(vec![
+        BatchFolderRow {
+            path: "D:/Downloads".into(),
+            selected: true,
+            note: "Переместить: 2".into(),
+            tone: 0,
+        },
+        BatchFolderRow {
+            path: "D:/Documents".into(),
+            selected: true,
+            note: "Переместить: 1 · Конфликты: 1".into(),
+            tone: 2,
+        },
+        BatchFolderRow {
+            path: "D:/Archive".into(),
+            selected: false,
+            note: "".into(),
+            tone: 0,
+        },
+    ]));
+    app.set_batch_selected_text(
+        s.format("sort_batch_selected", &[("selected", "2"), ("total", "3")])
+            .into(),
+    );
+    app.set_folder_status(
+        s.format(
+            "sort_batch_status_plan",
+            &[("ready", "2"), ("total", "2"), ("failed", "0")],
+        )
+        .into(),
+    );
+    app.set_folder_status_kind(1);
+    app.set_analyze_label(s.text("sort_reanalyze").into());
+    app.set_execute_label("Выполнить (3)".into());
+    app.set_can_analyze(true);
+    app.set_can_execute(true);
+    app.set_plan_rows(model(vec![
+        PlanRow {
+            folder: "Downloads".into(),
+            source: "Отчёт за квартал.pdf".into(),
+            target: "2026/12/21/PDF/Отчёт за квартал.pdf".into(),
+            kind: "PDF".into(),
+            date: "21.12.2026".into(),
+            size: "1,2 МБ".into(),
+            status: s.text("plan_move").into(),
+            tone: 0,
+        },
+        PlanRow {
+            folder: "Downloads".into(),
+            source: "photo_2026.jpg".into(),
+            target: "2026/12/21/Фото/photo_2026.jpg".into(),
+            kind: "Фото".into(),
+            date: "21.12.2026".into(),
+            size: "2,4 МБ".into(),
+            status: s.text("plan_move").into(),
+            tone: 0,
+        },
+        PlanRow {
+            folder: "Documents".into(),
+            source: "notes.txt".into(),
+            target: "2026/12/20/Документы/notes.txt".into(),
+            kind: "Документы".into(),
+            date: "20.12.2026".into(),
+            size: "4,2 КБ".into(),
+            status: s.text("plan_move").into(),
+            tone: 0,
+        },
+        PlanRow {
+            folder: "Documents".into(),
+            source: "desktop.ini".into(),
+            target: "—".into(),
+            kind: "—".into(),
+            date: "—".into(),
+            size: "—".into(),
+            status: format!("{}: системный", s.get("plan_skip")).into(),
+            tone: 1,
+        },
+    ]));
+    app.set_summary_to_move_text(format!("{}: 3", s.get("sort_summary_to_move")).into());
+    app.set_summary_skipped_text(format!("{}: 1", s.get("sort_summary_skipped")).into());
+    app.set_summary_conflicts_text(format!("{}: 1", s.get("sort_summary_conflicts")).into());
+    app.set_summary_pending_text(format!("{}: 0", s.get("sort_summary_pending")).into());
+    app.set_summary_bytes_text(format!("{}: 18,2 МБ", s.get("sort_summary_bytes")).into());
     app.set_plan_note("".into());
 }
 
@@ -432,6 +529,11 @@ fn make_scene(name: &str) -> AppWindow {
             build_sort_scene(&app, &s);
             app
         }
+        "sort_batch_light" => {
+            let app = new_app(Language::Ru, false);
+            build_batch_sort_scene(&app, &s);
+            app
+        }
         "overview_light" => {
             let app = new_app(Language::Ru, false);
             build_overview_scene(&app, &s);
@@ -597,6 +699,7 @@ fn ui_snapshots_render_and_match_baselines() {
     let names = [
         "sort_light",
         "sort_dark",
+        "sort_batch_light",
         "overview_light",
         "search_light",
         "settings_light",

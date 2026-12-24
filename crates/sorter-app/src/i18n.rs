@@ -138,6 +138,7 @@ pub fn apply_language(app: &AppWindow, language: Language) {
     app.set_t_sort_cancel(s.get("sort_cancel").into());
     app.set_t_sort_policy(s.get("sort_policy").into());
     app.set_t_sort_summary(s.get("sort_summary").into());
+    app.set_t_sort_col_folder(s.get("sort_batch_col_folder").into());
     app.set_t_sort_col_source(s.get("sort_col_source").into());
     app.set_t_sort_col_target(s.get("sort_col_target").into());
     app.set_t_sort_col_kind(s.get("sort_col_kind").into());
@@ -152,6 +153,10 @@ pub fn apply_language(app: &AppWindow, language: Language) {
     app.set_t_sort_skip(s.get("sort_skip").into());
     app.set_t_sort_overwrite(s.get("sort_overwrite").into());
     app.set_t_sort_apply_all(s.get("sort_apply_all").into());
+    app.set_t_sort_batch(s.get("sort_batch_button").into());
+    app.set_t_sort_batch_title(s.get("sort_batch_title").into());
+    app.set_t_sort_batch_all(s.get("sort_batch_all").into());
+    app.set_t_sort_batch_none(s.get("sort_batch_none").into());
     app.set_policy_items(ModelRc::new(VecModel::from(policy_labels(language))));
 
     // Overview tab (static labels).
