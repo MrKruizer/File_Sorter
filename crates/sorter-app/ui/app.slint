@@ -1,4 +1,37 @@
-import { ScrollView } from "std-widgets.slint";
+﻿import { ScrollView, Palette } from "std-widgets.slint";
+
+// Application colour tokens for light and dark themes. `dark` is driven by the
+// Rust controller from `ui.theme`; `system-dark` reflects Slint's OS colour
+// scheme detection (used for Theme::System).
+export global AppPalette {
+    in-out property <bool> dark: false;
+    out property <bool> system-dark: Palette.color-scheme == ColorScheme.dark;
+
+    out property <color> bg: dark ? #16181D : #F7F8FA;
+    out property <color> surface: dark ? #1F232B : #FFFFFF;
+    out property <color> row-alt: dark ? #20252E : #FAFBFC;
+    out property <color> surface-muted: dark ? #262B34 : #F3F4F6;
+    out property <color> header-bg: dark ? #2A303B : #EEF1F5;
+    out property <color> table-header: dark ? #252B35 : #F1F5F9;
+    out property <color> border: dark ? #343A46 : #D8DCE3;
+    out property <color> separator: dark ? #2C323D : #E5E7EB;
+    out property <color> text: dark ? #E8EAEE : #1B1F27;
+    out property <color> muted: dark ? #9AA3B2 : #5D6675;
+    out property <color> subtle: dark ? #8B95A5 : #9AA3B2;
+    out property <color> accent: #2563EB;
+    out property <color> accent-strong: dark ? #93C5FD : #1D4ED8;
+    out property <color> accent-soft: dark ? #1E3A5F : #EFF6FF;
+    out property <color> on-accent: #FFFFFF;
+    out property <color> success: dark ? #4ADE80 : #15803D;
+    out property <color> warning: dark ? #FBBF24 : #B45309;
+    out property <color> warning-soft: dark ? #3B2A16 : #FFF7ED;
+    out property <color> warning-border: dark ? #F59E0B : #F59E0B;
+    out property <color> danger: dark ? #F87171 : #B91C1C;
+    out property <color> danger-soft: dark ? #3A1D20 : #FEF2F2;
+    out property <color> danger-border: dark ? #7F1D1D : #FCA5A5;
+    out property <color> disabled-strong: dark ? #475569 : #CBD5E1;
+    out property <color> overlay: #99000000;
+}
 
 struct PlanRow {
     source: string,
@@ -86,11 +119,11 @@ component TabButton inherits Rectangle {
     height: 34px;
     width: 132px;
     border-radius: 6px;
-    background: root.selected ? #2563EB : transparent;
+    background: root.selected ? AppPalette.accent : transparent;
 
     Text {
         text: root.label;
-        color: root.selected ? #FFFFFF : #5D6675;
+        color: root.selected ? AppPalette.on-accent : AppPalette.muted;
         font-size: 14px;
         font-weight: root.selected ? 600 : 400;
         horizontal-alignment: center;
@@ -115,12 +148,12 @@ component SmallButton inherits Rectangle {
     width: 96px;
     border-radius: 6px;
     border-width: 1px;
-    border-color: root.primary ? #2563EB : #D8DCE3;
-    background: !root.active ? #F3F4F6 : (root.primary ? #2563EB : #FFFFFF);
+    border-color: root.primary ? AppPalette.accent : AppPalette.border;
+    background: !root.active ? AppPalette.surface-muted : (root.primary ? AppPalette.accent : AppPalette.surface);
 
     Text {
         text: root.label;
-        color: !root.active ? #9AA3B2 : (root.primary ? #FFFFFF : #1B1F27);
+        color: !root.active ? AppPalette.subtle : (root.primary ? AppPalette.on-accent : AppPalette.text);
         font-size: 13px;
         font-weight: 600;
         horizontal-alignment: center;
@@ -147,14 +180,14 @@ component OptionButton inherits Rectangle {
     width: 112px;
     border-radius: 6px;
     border-width: 1px;
-    border-color: !root.active ? #E5E7EB : (root.selected ? #2563EB : #D8DCE3);
-    background: !root.active ? #F3F4F6 : (root.selected ? #EFF6FF : #FFFFFF);
+    border-color: !root.active ? AppPalette.separator : (root.selected ? AppPalette.accent : AppPalette.border);
+    background: !root.active ? AppPalette.surface-muted : (root.selected ? AppPalette.accent-soft : AppPalette.surface);
 
     Text {
         width: parent.width;
         height: parent.height;
         text: root.label;
-        color: !root.active ? #9AA3B2 : (root.selected ? #1D4ED8 : #1B1F27);
+        color: !root.active ? AppPalette.subtle : (root.selected ? AppPalette.accent-strong : AppPalette.text);
         font-size: 13px;
         font-weight: root.selected ? 600 : 400;
         horizontal-alignment: center;
@@ -192,14 +225,14 @@ component CheckRow inherits Rectangle {
             height: 16px;
             border-radius: 3px;
             border-width: 1px;
-            border-color: !root.active ? #D8DCE3 : (root.checked ? #2563EB : #9AA3B2);
-            background: root.checked ? (root.active ? #2563EB : #CBD5E1) : (root.active ? #FFFFFF : #F3F4F6);
+            border-color: !root.active ? AppPalette.border : (root.checked ? AppPalette.accent : AppPalette.subtle);
+            background: root.checked ? (root.active ? AppPalette.accent : AppPalette.disabled-strong) : (root.active ? AppPalette.surface : AppPalette.surface-muted);
 
             Text {
                 width: parent.width;
                 height: parent.height;
-                text: "✓";
-                color: #FFFFFF;
+                text: "вњ“";
+                color: AppPalette.on-accent;
                 font-size: 12px;
                 font-weight: 700;
                 horizontal-alignment: center;
@@ -210,7 +243,7 @@ component CheckRow inherits Rectangle {
 
         Text {
             text: root.label;
-            color: root.active ? #1B1F27 : #9AA3B2;
+            color: root.active ? AppPalette.text : AppPalette.subtle;
             font-size: 13px;
             vertical-alignment: center;
             overflow: elide;
@@ -235,8 +268,8 @@ component TextField inherits Rectangle {
     height: 32px;
     border-radius: 6px;
     border-width: 1px;
-    border-color: #D8DCE3;
-    background: root.active ? #FFFFFF : #F3F4F6;
+    border-color: AppPalette.border;
+    background: root.active ? AppPalette.surface : AppPalette.surface-muted;
 
     if root.text == "" : Text {
         x: 10px;
@@ -244,7 +277,7 @@ component TextField inherits Rectangle {
         width: parent.width - 20px;
         height: parent.height;
         text: root.placeholder;
-        color: #9AA3B2;
+        color: AppPalette.subtle;
         font-size: 13px;
         vertical-alignment: center;
         overflow: elide;
@@ -256,7 +289,7 @@ component TextField inherits Rectangle {
         width: parent.width - 16px;
         height: parent.height - 8px;
         text <=> root.text;
-        color: root.active ? #1B1F27 : #9AA3B2;
+        color: root.active ? AppPalette.text : AppPalette.subtle;
         font-size: 13px;
         vertical-alignment: center;
         enabled: root.active;
@@ -273,14 +306,26 @@ component SearchField inherits Rectangle {
     in property <string> placeholder;
     in property <bool> active: true;
     in-out property <string> text;
+    in-out property <bool> focus-requested: false;
     callback changed(string);
     callback submitted();
+    callback focus-finished();
+
+    Timer {
+        interval: 1ms;
+        running: root.focus-requested;
+        triggered => {
+            input.focus();
+            root.focus-requested = false;
+            root.focus-finished();
+        }
+    }
 
     height: 34px;
     border-radius: 6px;
     border-width: 1px;
-    border-color: root.active ? #D8DCE3 : #E5E7EB;
-    background: root.active ? #FFFFFF : #F3F4F6;
+    border-color: root.active ? AppPalette.border : AppPalette.separator;
+    background: root.active ? AppPalette.surface : AppPalette.surface-muted;
 
     if root.text == "" : Text {
         x: 10px;
@@ -288,19 +333,19 @@ component SearchField inherits Rectangle {
         width: parent.width - 20px;
         height: parent.height;
         text: root.placeholder;
-        color: #9AA3B2;
+        color: AppPalette.subtle;
         font-size: 13px;
         vertical-alignment: center;
         overflow: elide;
     }
 
-    TextInput {
+    input := TextInput {
         x: 8px;
         y: 5px;
         width: parent.width - 16px;
         height: parent.height - 10px;
         text <=> root.text;
-        color: root.active ? #1B1F27 : #9AA3B2;
+        color: root.active ? AppPalette.text : AppPalette.subtle;
         font-size: 13px;
         vertical-alignment: center;
         enabled: root.active;
@@ -316,10 +361,21 @@ component SearchField inherits Rectangle {
 export component AppWindow inherits Window {
     title: root.t-app-title;
     icon: @image-url("../../../assets/icon.png");
-    width: 1200px;
-    height: 760px;
+    preferred-width: 1200px;
+    preferred-height: 760px;
+    min-width: 960px;
+    min-height: 600px;
+    background: AppPalette.bg;
+    forward-focus: shortcuts_scope;
 
     in-out property <int> active-tab: 0;
+    in-out property <bool> search-focus-pending: false;
+
+    // Keep the root shortcut scope focused when a tab (and possibly the
+    // previously focused text input) is replaced.
+    changed active-tab => {
+        shortcuts_scope.focus();
+    }
 
     // i18n
     in property <[string]> tab-titles;
@@ -468,6 +524,9 @@ export component AppWindow inherits Window {
     in property <string> t-settings-logging;
     in property <string> t-settings-log-level;
     in property <[string]> log-level-items;
+    in property <string> t-settings-theme;
+    in property <[string]> theme-items;
+    in property <string> t-settings-shortcuts;
 
     // Journal tab i18n
     in property <string> t-journal-folder;
@@ -647,6 +706,7 @@ export component AppWindow inherits Window {
     in property <string> settings-status-text;
     in property <int> settings-status-kind: 0;
     in property <int> settings-language-index: 0;
+    in property <int> settings-theme-index: 0;
     in property <string> settings-data-dir-text;
     in property <int> settings-log-level-index: 2;
     in property <string> settings-log-hint-text;
@@ -754,7 +814,10 @@ export component AppWindow inherits Window {
     callback settings-reset();
     callback settings-remove-requested();
     callback language-selected(int);
+    callback theme-selected(int);
     callback log-level-selected(int);
+    callback shortcut-refresh();
+    callback shortcut-undo();
 
     callback journal-filter-selected(int);
     callback journal-refresh();
@@ -764,15 +827,116 @@ export component AppWindow inherits Window {
     callback confirm-accept();
     callback confirm-dismiss();
 
-    Rectangle {
-        width: 100%;
-        height: 100%;
+    shortcuts_scope := FocusScope {
+        // Fallback for backends/layouts where Ctrl+<letter> does not arrive as
+        // the Latin logical key (e.g. winit on Windows either sends an ASCII
+        // control character or the letter of the active keyboard layout;
+        // Russian layout maps F/Z/O to а/я/щ).
+        key-pressed(event) => {
+            if (event.modifiers.control) {
+                if (event.text == "\u{0006}" || event.text == "f" || event.text == "F"
+                    || event.text == "а" || event.text == "А") {
+                    root.search-submode-selected(0);
+                    root.tab-selected(2);
+                    root.search-focus-pending = true;
+                    return accept;
+                }
+                if (event.text == "\u{001a}" || event.text == "z" || event.text == "Z"
+                    || event.text == "я" || event.text == "Я") {
+                    root.shortcut-undo();
+                    return accept;
+                }
+                if (event.text == "\u{000f}" || event.text == "o" || event.text == "O"
+                    || event.text == "щ" || event.text == "Щ") {
+                    root.tab-selected(0);
+                    root.browse-folder();
+                    return accept;
+                }
+            }
+            if (event.text == Key.Escape) {
+                if (root.confirm-visible) {
+                    root.confirm-visible = false;
+                    root.confirm-dismiss();
+                } else {
+                    root.folders-open = false;
+                    root.search-type-open = false;
+                    root.journal-filter-open = false;
+                }
+                return accept;
+            }
+            if (event.text == Key.F5) {
+                root.shortcut-refresh();
+                return accept;
+            }
+            reject
+        }
 
-        VerticalLayout {
-            // ============================ Header ============================
+        KeyBinding {
+            keys: @keys(Control + "1");
+            activated => { root.tab-selected(0); }
+        }
+        KeyBinding {
+            keys: @keys(Control + "2");
+            activated => { root.tab-selected(1); }
+        }
+        KeyBinding {
+            keys: @keys(Control + "3");
+            activated => { root.tab-selected(2); }
+        }
+        KeyBinding {
+            keys: @keys(Control + "4");
+            activated => { root.tab-selected(3); }
+        }
+        KeyBinding {
+            keys: @keys(Control + "5");
+            activated => { root.tab-selected(4); }
+        }
+        KeyBinding {
+            keys: @keys(Control + F);
+            activated => {
+                root.search-submode-selected(0);
+                root.tab-selected(2);
+                root.search-focus-pending = true;
+            }
+        }
+        KeyBinding {
+            keys: @keys(F5);
+            activated => { root.shortcut-refresh(); }
+        }
+        KeyBinding {
+            keys: @keys(Control + Z);
+            activated => { root.shortcut-undo(); }
+        }
+        KeyBinding {
+            keys: @keys(Control + O);
+            activated => {
+                root.tab-selected(0);
+                root.browse-folder();
+            }
+        }
+        KeyBinding {
+            keys: @keys(Escape);
+            activated => {
+                if root.confirm-visible {
+                    root.confirm-visible = false;
+                    root.confirm-dismiss();
+                } else {
+                    root.folders-open = false;
+                    root.search-type-open = false;
+                    root.journal-filter-open = false;
+                }
+            }
+        }
+
+        Rectangle {
+            width: 100%;
+            height: 100%;
+
+            VerticalLayout {
+                // ============================ Header ============================
             Rectangle {
                 height: 56px;
-                background: #FFFFFF;
+                background: AppPalette.surface;
 
                 HorizontalLayout {
                     padding-left: 20px;
@@ -781,7 +945,7 @@ export component AppWindow inherits Window {
 
                     Text {
                         text: root.t-app-title;
-                        color: #1B1F27;
+                        color: AppPalette.text;
                         font-size: 20px;
                         font-weight: 700;
                         width: 92px;
@@ -811,18 +975,18 @@ export component AppWindow inherits Window {
 
             Rectangle {
                 height: 1px;
-                background: #D8DCE3;
+                background: AppPalette.border;
             }
 
             Rectangle {
                 vertical-stretch: 1;
-                background: #F7F8FA;
+                background: AppPalette.bg;
 
                 // ======================= Tab 1: Sort =======================
                 if root.active-tab == 0 : Rectangle {
                     width: parent.width;
                     height: parent.height;
-                    background: #F7F8FA;
+                    background: AppPalette.bg;
 
                     VerticalLayout {
                         width: parent.width;
@@ -837,7 +1001,7 @@ export component AppWindow inherits Window {
 
                             Text {
                                 text: root.t-sort-folder;
-                                color: #5D6675;
+                                color: AppPalette.muted;
                                 font-size: 13px;
                                 width: 48px;
                             }
@@ -848,16 +1012,16 @@ export component AppWindow inherits Window {
                                 height: 32px;
                                 border-radius: 6px;
                                 border-width: 1px;
-                                border-color: #D8DCE3;
-                                background: root.folders-enabled ? #FFFFFF : #F3F4F6;
+                                border-color: AppPalette.border;
+                                background: root.folders-enabled ? AppPalette.surface : AppPalette.surface-muted;
 
                                 Text {
                                     x: 10px;
                                     y: 0;
                                     width: parent.width - 34px;
                                     height: parent.height;
-                                    text: root.selected-folder-text == "" ? "—" : root.selected-folder-text;
-                                    color: root.folders-enabled ? #1B1F27 : #9AA3B2;
+                                    text: root.selected-folder-text == "" ? "вЂ”" : root.selected-folder-text;
+                                    color: root.folders-enabled ? AppPalette.text : AppPalette.subtle;
                                     font-size: 13px;
                                     vertical-alignment: center;
                                     overflow: elide;
@@ -869,7 +1033,7 @@ export component AppWindow inherits Window {
                                     width: 18px;
                                     height: parent.height;
                                     text: "v";
-                                    color: #5D6675;
+                                    color: AppPalette.muted;
                                     font-size: 13px;
                                     horizontal-alignment: center;
                                     vertical-alignment: center;
@@ -890,8 +1054,8 @@ export component AppWindow inherits Window {
                                 height: 32px;
                                 border-radius: 6px;
                                 border-width: 1px;
-                                border-color: #D8DCE3;
-                                background: root.folders-enabled ? #FFFFFF : #F3F4F6;
+                                border-color: AppPalette.border;
+                                background: root.folders-enabled ? AppPalette.surface : AppPalette.surface-muted;
 
                                 if root.new-folder-path == "" : Text {
                                     x: 10px;
@@ -899,7 +1063,7 @@ export component AppWindow inherits Window {
                                     width: parent.width - 20px;
                                     height: parent.height;
                                     text: root.t-sort-placeholder;
-                                    color: #9AA3B2;
+                                    color: AppPalette.subtle;
                                     font-size: 13px;
                                     vertical-alignment: center;
                                     overflow: elide;
@@ -911,7 +1075,7 @@ export component AppWindow inherits Window {
                                     width: parent.width - 16px;
                                     height: parent.height - 8px;
                                     text <=> root.new-folder-path;
-                                    color: #1B1F27;
+                                    color: AppPalette.text;
                                     font-size: 13px;
                                     vertical-alignment: center;
                                     enabled: root.folders-enabled;
@@ -960,10 +1124,10 @@ export component AppWindow inherits Window {
                         if root.folders-open && root.folders-enabled && root.folder-items.length > 0 : Rectangle {
                             horizontal-stretch: 1;
                             height: min(160px, 12px + root.folder-items.length * 30px);
-                            background: #FFFFFF;
+                            background: AppPalette.surface;
                             border-radius: 6px;
                             border-width: 1px;
-                            border-color: #D8DCE3;
+                            border-color: AppPalette.border;
 
                             ScrollView {
                                 width: 100%;
@@ -978,7 +1142,7 @@ export component AppWindow inherits Window {
                                     for folder[i] in root.folder-items : Rectangle {
                                         height: 28px;
                                         border-radius: 4px;
-                                        background: root.selected-folder-index == i ? #EFF6FF : transparent;
+                                        background: root.selected-folder-index == i ? AppPalette.accent-soft : transparent;
 
                                         Text {
                                             x: 8px;
@@ -986,7 +1150,7 @@ export component AppWindow inherits Window {
                                             width: parent.width - 16px;
                                             height: parent.height;
                                             text: folder;
-                                            color: #1B1F27;
+                                            color: AppPalette.text;
                                             font-size: 13px;
                                             vertical-alignment: center;
                                             overflow: elide;
@@ -1011,7 +1175,7 @@ export component AppWindow inherits Window {
 
                             Text {
                                 text: root.folder-status;
-                                color: root.folder-status-kind == 2 ? #B45309 : (root.folder-status-kind == 3 ? #B91C1C : #15803D);
+                                color: root.folder-status-kind == 2 ? AppPalette.warning : (root.folder-status-kind == 3 ? AppPalette.danger : AppPalette.success);
                                 font-size: 13px;
                                 horizontal-stretch: 1;
                                 overflow: elide;
@@ -1019,7 +1183,7 @@ export component AppWindow inherits Window {
 
                             Text {
                                 text: root.t-sort-policy;
-                                color: #5D6675;
+                                color: AppPalette.muted;
                                 font-size: 13px;
                             }
 
@@ -1037,7 +1201,7 @@ export component AppWindow inherits Window {
 
                         if root.admin-warning-text != "" : Text {
                             text: root.admin-warning-text;
-                            color: #B45309;
+                            color: AppPalette.warning;
                             font-size: 12px;
                             wrap: word-wrap;
                         }
@@ -1045,7 +1209,7 @@ export component AppWindow inherits Window {
                         // Result banner
                         if root.result-text != "" : Text {
                             text: root.result-text;
-                            color: root.result-kind == 3 ? #B91C1C : (root.result-kind == 2 ? #B45309 : #15803D);
+                            color: root.result-kind == 3 ? AppPalette.danger : (root.result-kind == 2 ? AppPalette.warning : AppPalette.success);
                             font-size: 13px;
                             font-weight: 600;
                             wrap: word-wrap;
@@ -1055,17 +1219,17 @@ export component AppWindow inherits Window {
                         if root.busy : Rectangle {
                             height: 6px;
                             border-radius: 3px;
-                            background: #E5E7EB;
+                            background: AppPalette.separator;
 
                             Rectangle {
                                 width: parent.width * root.progress;
                                 border-radius: 3px;
-                                background: #2563EB;
+                                background: AppPalette.accent;
                             }
                         }
                         if root.progress-text != "" : Text {
                             text: root.progress-text;
-                            color: #5D6675;
+                            color: AppPalette.muted;
                             font-size: 12px;
                             overflow: elide;
                         }
@@ -1074,10 +1238,10 @@ export component AppWindow inherits Window {
                         if root.has-path-warning : Rectangle {
                             horizontal-stretch: 1;
                             height: 104px;
-                            background: #FFF7ED;
+                            background: AppPalette.warning-soft;
                             border-radius: 6px;
                             border-width: 1px;
-                            border-color: #F59E0B;
+                            border-color: AppPalette.warning-border;
 
                             VerticalLayout {
                                 padding: 8px;
@@ -1086,7 +1250,7 @@ export component AppWindow inherits Window {
 
                                 Text {
                                     text: root.path-warning-text;
-                                    color: #B45309;
+                                    color: AppPalette.warning;
                                     font-size: 13px;
                                     font-weight: 600;
                                     wrap: word-wrap;
@@ -1120,10 +1284,10 @@ export component AppWindow inherits Window {
                         if root.has-pending-conflict : Rectangle {
                             horizontal-stretch: 1;
                             height: 112px;
-                            background: #FFF7ED;
+                            background: AppPalette.warning-soft;
                             border-radius: 6px;
                             border-width: 1px;
-                            border-color: #F59E0B;
+                            border-color: AppPalette.warning-border;
 
                             VerticalLayout {
                                 padding: 8px;
@@ -1131,15 +1295,15 @@ export component AppWindow inherits Window {
                                 alignment: start;
 
                                 Text {
-                                    text: root.t-sort-conflict + " · " + root.t-sort-conflict-message;
-                                    color: #B45309;
+                                    text: root.t-sort-conflict + " В· " + root.t-sort-conflict-message;
+                                    color: AppPalette.warning;
                                     font-size: 13px;
                                     font-weight: 600;
                                 }
 
                                 Text {
-                                    text: root.conflict-source + " → " + root.conflict-target;
-                                    color: #1B1F27;
+                                    text: root.conflict-source + " в†’ " + root.conflict-target;
+                                    color: AppPalette.text;
                                     font-size: 13px;
                                     overflow: elide;
                                 }
@@ -1193,14 +1357,14 @@ export component AppWindow inherits Window {
                             Rectangle {
                                 horizontal-stretch: 1;
                                 vertical-stretch: 1;
-                                background: #FFFFFF;
+                                background: AppPalette.surface;
                                 border-radius: 6px;
                                 border-width: 1px;
-                                border-color: #D8DCE3;
+                                border-color: AppPalette.border;
 
                                 if root.plan-rows.length == 0 : Text {
                                     text: root.has-selection ? root.t-sort-empty-plan : root.t-sort-empty-folders;
-                                    color: #5D6675;
+                                    color: AppPalette.muted;
                                     font-size: 14px;
                                     wrap: word-wrap;
                                     horizontal-alignment: center;
@@ -1220,7 +1384,7 @@ export component AppWindow inherits Window {
 
                                         Rectangle {
                                             height: 30px;
-                                            background: #EEF1F5;
+                                            background: AppPalette.header-bg;
 
                                             HorizontalLayout {
                                                 padding-left: 8px;
@@ -1228,18 +1392,18 @@ export component AppWindow inherits Window {
                                                 spacing: 6px;
                                                 alignment: center;
 
-                                                Text { text: root.t-sort-col-source; width: 150px; color: #5D6675; font-size: 12px; font-weight: 600; overflow: elide; }
-                                                Text { text: root.t-sort-col-target; width: 210px; color: #5D6675; font-size: 12px; font-weight: 600; overflow: elide; }
-                                                Text { text: root.t-sort-col-kind; width: 88px; color: #5D6675; font-size: 12px; font-weight: 600; overflow: elide; }
-                                                Text { text: root.t-sort-col-date; width: 76px; color: #5D6675; font-size: 12px; font-weight: 600; overflow: elide; }
-                                                Text { text: root.t-sort-col-size; width: 64px; color: #5D6675; font-size: 12px; font-weight: 600; overflow: elide; }
-                                                Text { text: root.t-sort-col-status; width: 110px; color: #5D6675; font-size: 12px; font-weight: 600; overflow: elide; }
+                                                Text { text: root.t-sort-col-source; width: 150px; color: AppPalette.muted; font-size: 12px; font-weight: 600; overflow: elide; }
+                                                Text { text: root.t-sort-col-target; width: 210px; color: AppPalette.muted; font-size: 12px; font-weight: 600; overflow: elide; }
+                                                Text { text: root.t-sort-col-kind; width: 88px; color: AppPalette.muted; font-size: 12px; font-weight: 600; overflow: elide; }
+                                                Text { text: root.t-sort-col-date; width: 76px; color: AppPalette.muted; font-size: 12px; font-weight: 600; overflow: elide; }
+                                                Text { text: root.t-sort-col-size; width: 64px; color: AppPalette.muted; font-size: 12px; font-weight: 600; overflow: elide; }
+                                                Text { text: root.t-sort-col-status; width: 110px; color: AppPalette.muted; font-size: 12px; font-weight: 600; overflow: elide; }
                                             }
                                         }
 
                                         for row[idx] in root.plan-rows : Rectangle {
                                             height: 28px;
-                                            background: row.tone == 2 ? #FFF7ED : (row.tone == 3 ? #FEF2F2 : (Math.mod(idx, 2) == 0 ? #FFFFFF : #FAFBFC));
+                                            background: row.tone == 2 ? AppPalette.warning-soft : (row.tone == 3 ? AppPalette.danger-soft : (Math.mod(idx, 2) == 0 ? AppPalette.surface : AppPalette.row-alt));
 
                                             HorizontalLayout {
                                                 padding-left: 8px;
@@ -1247,15 +1411,15 @@ export component AppWindow inherits Window {
                                                 spacing: 6px;
                                                 alignment: center;
 
-                                                Text { text: row.source; width: 150px; color: #1B1F27; font-size: 12px; overflow: elide; }
-                                                Text { text: row.target; width: 210px; color: #5D6675; font-size: 12px; overflow: elide; }
-                                                Text { text: row.kind; width: 88px; color: #5D6675; font-size: 12px; overflow: elide; }
-                                                Text { text: row.date; width: 76px; color: #5D6675; font-size: 12px; overflow: elide; }
-                                                Text { text: row.size; width: 64px; color: #5D6675; font-size: 12px; overflow: elide; }
+                                                Text { text: row.source; width: 150px; color: AppPalette.text; font-size: 12px; overflow: elide; }
+                                                Text { text: row.target; width: 210px; color: AppPalette.muted; font-size: 12px; overflow: elide; }
+                                                Text { text: row.kind; width: 88px; color: AppPalette.muted; font-size: 12px; overflow: elide; }
+                                                Text { text: row.date; width: 76px; color: AppPalette.muted; font-size: 12px; overflow: elide; }
+                                                Text { text: row.size; width: 64px; color: AppPalette.muted; font-size: 12px; overflow: elide; }
                                                 Text {
                                                     text: row.status;
                                                     width: 110px;
-                                                    color: row.tone == 2 ? #B45309 : (row.tone == 3 ? #B91C1C : (row.tone == 1 ? #9AA3B2 : #15803D));
+                                                    color: row.tone == 2 ? AppPalette.warning : (row.tone == 3 ? AppPalette.danger : (row.tone == 1 ? AppPalette.subtle : AppPalette.success));
                                                     font-size: 12px;
                                                     overflow: elide;
                                                 }
@@ -1268,10 +1432,10 @@ export component AppWindow inherits Window {
                             Rectangle {
                                 width: 270px;
                                 vertical-stretch: 1;
-                                background: #FFFFFF;
+                                background: AppPalette.surface;
                                 border-radius: 6px;
                                 border-width: 1px;
-                                border-color: #D8DCE3;
+                                border-color: AppPalette.border;
 
                                 VerticalLayout {
                                     padding: 12px;
@@ -1279,26 +1443,26 @@ export component AppWindow inherits Window {
 
                                     Text {
                                         text: root.t-sort-summary;
-                                        color: #1B1F27;
+                                        color: AppPalette.text;
                                         font-size: 16px;
                                         font-weight: 600;
                                     }
 
-                                    Text { text: root.summary-to-move-text; color: #15803D; font-size: 13px; font-weight: 600; }
-                                    Text { text: root.summary-skipped-text; color: #5D6675; font-size: 13px; }
-                                    Text { text: root.summary-conflicts-text; color: #1B1F27; font-size: 13px; }
-                                    Text { text: root.summary-pending-text; color: root.has-pending-conflict ? #B45309 : #5D6675; font-size: 13px; }
-                                    Text { text: root.summary-bytes-text; color: #5D6675; font-size: 13px; }
-                                    Text { text: root.plan-note; color: #9AA3B2; font-size: 12px; wrap: word-wrap; }
+                                    Text { text: root.summary-to-move-text; color: AppPalette.success; font-size: 13px; font-weight: 600; }
+                                    Text { text: root.summary-skipped-text; color: AppPalette.muted; font-size: 13px; }
+                                    Text { text: root.summary-conflicts-text; color: AppPalette.text; font-size: 13px; }
+                                    Text { text: root.summary-pending-text; color: root.has-pending-conflict ? AppPalette.warning : AppPalette.muted; font-size: 13px; }
+                                    Text { text: root.summary-bytes-text; color: AppPalette.muted; font-size: 13px; }
+                                    Text { text: root.plan-note; color: AppPalette.subtle; font-size: 12px; wrap: word-wrap; }
 
                                     Rectangle {
                                         height: 1px;
-                                        background: #E5E7EB;
+                                        background: AppPalette.separator;
                                     }
 
                                     Text {
                                         text: root.t-only-move;
-                                        color: #15803D;
+                                        color: AppPalette.success;
                                         font-size: 12px;
                                         wrap: word-wrap;
                                     }
@@ -1327,7 +1491,7 @@ export component AppWindow inherits Window {
                 if root.active-tab == 1 : Rectangle {
                     width: parent.width;
                     height: parent.height;
-                    background: #F7F8FA;
+                    background: AppPalette.bg;
 
                     VerticalLayout {
                         width: parent.width;
@@ -1342,7 +1506,7 @@ export component AppWindow inherits Window {
 
                             Text {
                                 text: root.t-sort-folder;
-                                color: #5D6675;
+                                color: AppPalette.muted;
                                 font-size: 13px;
                                 width: 48px;
                                 vertical-alignment: center;
@@ -1354,16 +1518,16 @@ export component AppWindow inherits Window {
                                 height: 32px;
                                 border-radius: 6px;
                                 border-width: 1px;
-                                border-color: #D8DCE3;
-                                background: root.folders-enabled ? #FFFFFF : #F3F4F6;
+                                border-color: AppPalette.border;
+                                background: root.folders-enabled ? AppPalette.surface : AppPalette.surface-muted;
 
                                 Text {
                                     x: 10px;
                                     y: 0;
                                     width: parent.width - 34px;
                                     height: parent.height;
-                                    text: root.selected-folder-text == "" ? "—" : root.selected-folder-text;
-                                    color: root.folders-enabled ? #1B1F27 : #9AA3B2;
+                                    text: root.selected-folder-text == "" ? "вЂ”" : root.selected-folder-text;
+                                    color: root.folders-enabled ? AppPalette.text : AppPalette.subtle;
                                     font-size: 13px;
                                     vertical-alignment: center;
                                     overflow: elide;
@@ -1375,7 +1539,7 @@ export component AppWindow inherits Window {
                                     width: 18px;
                                     height: parent.height;
                                     text: "v";
-                                    color: #5D6675;
+                                    color: AppPalette.muted;
                                     font-size: 13px;
                                     horizontal-alignment: center;
                                     vertical-alignment: center;
@@ -1392,7 +1556,7 @@ export component AppWindow inherits Window {
 
                             if root.overview-status-text != "" : Text {
                                 text: root.overview-status-text;
-                                color: #5D6675;
+                                color: AppPalette.muted;
                                 font-size: 13px;
                                 vertical-alignment: center;
                             }
@@ -1424,10 +1588,10 @@ export component AppWindow inherits Window {
                         if root.folders-open && root.folders-enabled && root.folder-items.length > 0 : Rectangle {
                             horizontal-stretch: 1;
                             height: min(160px, 12px + root.folder-items.length * 30px);
-                            background: #FFFFFF;
+                            background: AppPalette.surface;
                             border-radius: 6px;
                             border-width: 1px;
-                            border-color: #D8DCE3;
+                            border-color: AppPalette.border;
 
                             ScrollView {
                                 width: 100%;
@@ -1442,7 +1606,7 @@ export component AppWindow inherits Window {
                                     for folder[i] in root.folder-items : Rectangle {
                                         height: 28px;
                                         border-radius: 4px;
-                                        background: root.selected-folder-index == i ? #EFF6FF : transparent;
+                                        background: root.selected-folder-index == i ? AppPalette.accent-soft : transparent;
 
                                         Text {
                                             x: 8px;
@@ -1450,7 +1614,7 @@ export component AppWindow inherits Window {
                                             width: parent.width - 16px;
                                             height: parent.height;
                                             text: folder;
-                                            color: #1B1F27;
+                                            color: AppPalette.text;
                                             font-size: 13px;
                                             vertical-alignment: center;
                                             overflow: elide;
@@ -1471,7 +1635,7 @@ export component AppWindow inherits Window {
                         // Action result (copy/open notifications)
                         if root.overview-result-text != "" : Text {
                             text: root.overview-result-text;
-                            color: root.overview-result-kind == 3 ? #B91C1C : #15803D;
+                            color: root.overview-result-kind == 3 ? AppPalette.danger : AppPalette.success;
                             font-size: 13px;
                             font-weight: 600;
                             wrap: word-wrap;
@@ -1480,10 +1644,10 @@ export component AppWindow inherits Window {
                         // ----- Empty / error / loading states -----
                         if !root.overview-has-folders : Rectangle {
                             vertical-stretch: 1;
-                            background: #FFFFFF;
+                            background: AppPalette.surface;
                             border-radius: 6px;
                             border-width: 1px;
-                            border-color: #D8DCE3;
+                            border-color: AppPalette.border;
 
                             Text {
                                 x: 32px;
@@ -1491,7 +1655,7 @@ export component AppWindow inherits Window {
                                 width: parent.width - 64px;
                                 height: parent.height;
                                 text: root.t-overview-no-folders;
-                                color: #5D6675;
+                                color: AppPalette.muted;
                                 font-size: 14px;
                                 wrap: word-wrap;
                                 horizontal-alignment: center;
@@ -1501,10 +1665,10 @@ export component AppWindow inherits Window {
 
                         if root.overview-has-folders && root.overview-has-error : Rectangle {
                             vertical-stretch: 1;
-                            background: #FEF2F2;
+                            background: AppPalette.danger-soft;
                             border-radius: 6px;
                             border-width: 1px;
-                            border-color: #FCA5A5;
+                            border-color: AppPalette.danger-border;
 
                             Text {
                                 x: 32px;
@@ -1512,7 +1676,7 @@ export component AppWindow inherits Window {
                                 width: parent.width - 64px;
                                 height: parent.height;
                                 text: root.overview-error-text;
-                                color: #B91C1C;
+                                color: AppPalette.danger;
                                 font-size: 14px;
                                 font-weight: 600;
                                 wrap: word-wrap;
@@ -1523,10 +1687,10 @@ export component AppWindow inherits Window {
 
                         if root.overview-has-folders && !root.overview-has-error && root.overview-is-empty : Rectangle {
                             vertical-stretch: 1;
-                            background: #FFFFFF;
+                            background: AppPalette.surface;
                             border-radius: 6px;
                             border-width: 1px;
-                            border-color: #D8DCE3;
+                            border-color: AppPalette.border;
 
                             VerticalLayout {
                                 alignment: center;
@@ -1536,7 +1700,7 @@ export component AppWindow inherits Window {
                                 Text {
                                     width: 100%;
                                     text: root.t-overview-empty;
-                                    color: #5D6675;
+                                    color: AppPalette.muted;
                                     font-size: 14px;
                                     wrap: word-wrap;
                                     horizontal-alignment: center;
@@ -1559,10 +1723,10 @@ export component AppWindow inherits Window {
 
                         if root.overview-has-folders && !root.overview-has-error && root.overview-loading && !root.overview-has-tree : Rectangle {
                             vertical-stretch: 1;
-                            background: #FFFFFF;
+                            background: AppPalette.surface;
                             border-radius: 6px;
                             border-width: 1px;
-                            border-color: #D8DCE3;
+                            border-color: AppPalette.border;
 
                             Text {
                                 x: 32px;
@@ -1570,7 +1734,7 @@ export component AppWindow inherits Window {
                                 width: parent.width - 64px;
                                 height: parent.height;
                                 text: root.t-overview-loading;
-                                color: #5D6675;
+                                color: AppPalette.muted;
                                 font-size: 14px;
                                 horizontal-alignment: center;
                                 vertical-alignment: center;
@@ -1587,10 +1751,10 @@ export component AppWindow inherits Window {
                             Rectangle {
                                 width: 310px;
                                 vertical-stretch: 1;
-                                background: #FFFFFF;
+                                background: AppPalette.surface;
                                 border-radius: 6px;
                                 border-width: 1px;
-                                border-color: #D8DCE3;
+                                border-color: AppPalette.border;
 
                                 VerticalLayout {
                                     padding: 10px;
@@ -1602,7 +1766,7 @@ export component AppWindow inherits Window {
 
                                         Text {
                                             text: root.t-overview-tree-title;
-                                            color: #1B1F27;
+                                            color: AppPalette.text;
                                             font-size: 15px;
                                             font-weight: 600;
                                             horizontal-stretch: 1;
@@ -1610,7 +1774,7 @@ export component AppWindow inherits Window {
 
                                         Text {
                                             text: root.t-overview-tree-hint;
-                                            color: #9AA3B2;
+                                            color: AppPalette.subtle;
                                             font-size: 11px;
                                             vertical-alignment: bottom;
                                         }
@@ -1618,14 +1782,14 @@ export component AppWindow inherits Window {
 
                                     Text {
                                         text: root.overview-stats-text;
-                                        color: #5D6675;
+                                        color: AppPalette.muted;
                                         font-size: 12px;
                                         overflow: elide;
                                     }
 
                                     Rectangle {
                                         height: 1px;
-                                        background: #E5E7EB;
+                                        background: AppPalette.separator;
                                     }
 
                                     Rectangle {
@@ -1644,7 +1808,7 @@ export component AppWindow inherits Window {
                                                 for row[idx] in root.overview-tree-rows : Rectangle {
                                                     height: 28px;
                                                     border-radius: 4px;
-                                                    background: row.selected ? #EFF6FF : transparent;
+                                                    background: row.selected ? AppPalette.accent-soft : transparent;
 
                                                     HorizontalLayout {
                                                         padding-left: 4px;
@@ -1657,9 +1821,9 @@ export component AppWindow inherits Window {
                                                         }
 
                                                         Text {
-                                                            text: row.kind == 2 ? "•" : (row.expanded ? "▾" : "▸");
+                                                            text: row.kind == 2 ? "вЂў" : (row.expanded ? "в–ѕ" : "в–ё");
                                                             width: 14px;
-                                                            color: #5D6675;
+                                                            color: AppPalette.muted;
                                                             font-size: 12px;
                                                             horizontal-alignment: center;
                                                             vertical-alignment: center;
@@ -1667,7 +1831,7 @@ export component AppWindow inherits Window {
 
                                                         Text {
                                                             text: row.label;
-                                                            color: row.selected ? #1D4ED8 : #1B1F27;
+                                                            color: row.selected ? AppPalette.accent-strong : AppPalette.text;
                                                             font-size: 13px;
                                                             font-weight: row.selected || row.kind < 2 ? 600 : 400;
                                                             vertical-alignment: center;
@@ -1675,7 +1839,7 @@ export component AppWindow inherits Window {
 
                                                         Text {
                                                             text: row.count;
-                                                            color: #5D6675;
+                                                            color: AppPalette.muted;
                                                             font-size: 12px;
                                                             vertical-alignment: center;
                                                         }
@@ -1686,7 +1850,7 @@ export component AppWindow inherits Window {
 
                                                         Text {
                                                             text: row.size;
-                                                            color: #9AA3B2;
+                                                            color: AppPalette.subtle;
                                                             font-size: 11px;
                                                             vertical-alignment: center;
                                                         }
@@ -1709,14 +1873,14 @@ export component AppWindow inherits Window {
                             Rectangle {
                                 horizontal-stretch: 1;
                                 vertical-stretch: 1;
-                                background: #FFFFFF;
+                                background: AppPalette.surface;
                                 border-radius: 6px;
                                 border-width: 1px;
-                                border-color: #D8DCE3;
+                                border-color: AppPalette.border;
 
                                 if !root.overview-has-day : Text {
                                     text: root.t-overview-select-day;
-                                    color: #5D6675;
+                                    color: AppPalette.muted;
                                     font-size: 14px;
                                     wrap: word-wrap;
                                     horizontal-alignment: center;
@@ -1745,7 +1909,7 @@ export component AppWindow inherits Window {
                                             if idx > 0 : Text {
                                                 text: "/";
                                                 width: 8px;
-                                                color: #9AA3B2;
+                                                color: AppPalette.subtle;
                                                 font-size: 14px;
                                                 horizontal-alignment: center;
                                                 vertical-alignment: center;
@@ -1755,11 +1919,11 @@ export component AppWindow inherits Window {
                                                 width: idx == 0 ? 50px : 44px;
                                                 height: 26px;
                                                 border-radius: 4px;
-                                                background: idx < 2 ? #EFF6FF : transparent;
+                                                background: idx < 2 ? AppPalette.accent-soft : transparent;
 
                                                 Text {
                                                     text: crumb;
-                                                    color: idx < 2 ? #1D4ED8 : #1B1F27;
+                                                    color: idx < 2 ? AppPalette.accent-strong : AppPalette.text;
                                                     font-size: 14px;
                                                     font-weight: 600;
                                                     horizontal-alignment: center;
@@ -1782,7 +1946,7 @@ export component AppWindow inherits Window {
 
                                         Text {
                                             text: root.overview-day-totals-text;
-                                            color: #5D6675;
+                                            color: AppPalette.muted;
                                             font-size: 12px;
                                             vertical-alignment: center;
                                         }
@@ -1846,14 +2010,14 @@ export component AppWindow inherits Window {
                                     // Day items table
                                     Rectangle {
                                         vertical-stretch: 1;
-                                        background: #FFFFFF;
+                                        background: AppPalette.surface;
                                         border-radius: 4px;
                                         border-width: 1px;
-                                        border-color: #E5E7EB;
+                                        border-color: AppPalette.separator;
 
                                         if root.overview-day-rows.length == 0 : Text {
                                             text: root.overview-day-empty-text;
-                                            color: #5D6675;
+                                            color: AppPalette.muted;
                                             font-size: 13px;
                                             wrap: word-wrap;
                                             horizontal-alignment: center;
@@ -1874,7 +2038,7 @@ export component AppWindow inherits Window {
                                                 Rectangle {
                                                     width: 100%;
                                                     height: 28px;
-                                                    background: #EEF1F5;
+                                                    background: AppPalette.header-bg;
 
                                                     HorizontalLayout {
                                                         width: 100%;
@@ -1883,17 +2047,17 @@ export component AppWindow inherits Window {
                                                         spacing: 6px;
                                                         alignment: center;
 
-                                                        Text { text: root.t-overview-col-name; width: 380px; horizontal-alignment: left; color: #5D6675; font-size: 12px; font-weight: 600; overflow: elide; }
-                                                        Text { text: root.t-overview-col-type; width: 150px; horizontal-alignment: left; color: #5D6675; font-size: 12px; font-weight: 600; overflow: elide; }
-                                                        Text { text: root.t-overview-col-size; width: 90px; color: #5D6675; font-size: 12px; font-weight: 600; horizontal-alignment: right; overflow: elide; }
-                                                        Text { text: root.t-overview-col-modified; width: 140px; horizontal-alignment: left; color: #5D6675; font-size: 12px; font-weight: 600; overflow: elide; }
+                                                        Text { text: root.t-overview-col-name; width: 380px; horizontal-alignment: left; color: AppPalette.muted; font-size: 12px; font-weight: 600; overflow: elide; }
+                                                        Text { text: root.t-overview-col-type; width: 150px; horizontal-alignment: left; color: AppPalette.muted; font-size: 12px; font-weight: 600; overflow: elide; }
+                                                        Text { text: root.t-overview-col-size; width: 90px; color: AppPalette.muted; font-size: 12px; font-weight: 600; horizontal-alignment: right; overflow: elide; }
+                                                        Text { text: root.t-overview-col-modified; width: 140px; horizontal-alignment: left; color: AppPalette.muted; font-size: 12px; font-weight: 600; overflow: elide; }
                                                     }
                                                 }
 
                                                 for row[idx] in root.overview-day-rows : Rectangle {
                                                     width: 100%;
                                                     height: 28px;
-                                                    background: root.overview-selected-index == idx ? #EFF6FF : (Math.mod(idx, 2) == 0 ? #FFFFFF : #FAFBFC);
+                                                    background: root.overview-selected-index == idx ? AppPalette.accent-soft : (Math.mod(idx, 2) == 0 ? AppPalette.surface : AppPalette.row-alt);
 
                                                     HorizontalLayout {
                                                         width: 100%;
@@ -1906,7 +2070,7 @@ export component AppWindow inherits Window {
                                                             text: row.name;
                                                             width: 380px;
                                                             horizontal-alignment: left;
-                                                            color: root.overview-selected-index == idx ? #1D4ED8 : #1B1F27;
+                                                            color: root.overview-selected-index == idx ? AppPalette.accent-strong : AppPalette.text;
                                                             font-weight: root.overview-selected-index == idx ? 600 : 400;
                                                             font-size: 13px;
                                                             overflow: elide;
@@ -1915,14 +2079,14 @@ export component AppWindow inherits Window {
                                                             text: row.kind;
                                                             width: 150px;
                                                             horizontal-alignment: left;
-                                                            color: row.tone == 1 ? #1D4ED8 : #5D6675;
+                                                            color: row.tone == 1 ? AppPalette.accent-strong : AppPalette.muted;
                                                             font-size: 12px;
                                                             overflow: elide;
                                                         }
                                                         Text {
                                                             text: row.size;
                                                             width: 90px;
-                                                            color: #5D6675;
+                                                            color: AppPalette.muted;
                                                             font-size: 12px;
                                                             horizontal-alignment: right;
                                                             overflow: elide;
@@ -1931,7 +2095,7 @@ export component AppWindow inherits Window {
                                                             text: row.modified;
                                                             width: 140px;
                                                             horizontal-alignment: left;
-                                                            color: #5D6675;
+                                                            color: AppPalette.muted;
                                                             font-size: 12px;
                                                             overflow: elide;
                                                         }
@@ -1954,7 +2118,7 @@ export component AppWindow inherits Window {
 
                                         Text {
                                             text: root.overview-note-text;
-                                            color: #9AA3B2;
+                                            color: AppPalette.subtle;
                                             font-size: 12px;
                                             horizontal-stretch: 1;
                                             vertical-alignment: center;
@@ -1978,7 +2142,7 @@ export component AppWindow inherits Window {
                 if root.active-tab == 2 : Rectangle {
                     width: parent.width;
                     height: parent.height;
-                    background: #F7F8FA;
+                    background: AppPalette.bg;
 
                     VerticalLayout {
                         width: parent.width;
@@ -1993,7 +2157,7 @@ export component AppWindow inherits Window {
 
                             Text {
                                 text: root.t-sort-folder;
-                                color: #5D6675;
+                                color: AppPalette.muted;
                                 font-size: 13px;
                                 width: 48px;
                                 vertical-alignment: center;
@@ -2004,16 +2168,16 @@ export component AppWindow inherits Window {
                                 height: 32px;
                                 border-radius: 6px;
                                 border-width: 1px;
-                                border-color: #D8DCE3;
-                                background: (!root.search-busy && root.folders-enabled) ? #FFFFFF : #F3F4F6;
+                                border-color: AppPalette.border;
+                                background: (!root.search-busy && root.folders-enabled) ? AppPalette.surface : AppPalette.surface-muted;
 
                                 Text {
                                     x: 10px;
                                     y: 0;
                                     width: parent.width - 34px;
                                     height: parent.height;
-                                    text: root.selected-folder-text == "" ? "—" : root.selected-folder-text;
-                                    color: (!root.search-busy && root.folders-enabled) ? #1B1F27 : #9AA3B2;
+                                    text: root.selected-folder-text == "" ? "вЂ”" : root.selected-folder-text;
+                                    color: (!root.search-busy && root.folders-enabled) ? AppPalette.text : AppPalette.subtle;
                                     font-size: 13px;
                                     vertical-alignment: center;
                                     overflow: elide;
@@ -2025,7 +2189,7 @@ export component AppWindow inherits Window {
                                     width: 18px;
                                     height: parent.height;
                                     text: "v";
-                                    color: #5D6675;
+                                    color: AppPalette.muted;
                                     font-size: 13px;
                                     horizontal-alignment: center;
                                     vertical-alignment: center;
@@ -2095,10 +2259,10 @@ export component AppWindow inherits Window {
                         if root.folders-open && !root.search-busy && root.folders-enabled && root.folder-items.length > 0 : Rectangle {
                             horizontal-stretch: 1;
                             height: min(160px, 12px + root.folder-items.length * 30px);
-                            background: #FFFFFF;
+                            background: AppPalette.surface;
                             border-radius: 6px;
                             border-width: 1px;
-                            border-color: #D8DCE3;
+                            border-color: AppPalette.border;
 
                             ScrollView {
                                 width: 100%;
@@ -2113,7 +2277,7 @@ export component AppWindow inherits Window {
                                     for folder[i] in root.folder-items : Rectangle {
                                         height: 28px;
                                         border-radius: 4px;
-                                        background: root.selected-folder-index == i ? #EFF6FF : transparent;
+                                        background: root.selected-folder-index == i ? AppPalette.accent-soft : transparent;
 
                                         Text {
                                             x: 8px;
@@ -2121,7 +2285,7 @@ export component AppWindow inherits Window {
                                             width: parent.width - 16px;
                                             height: parent.height;
                                             text: folder;
-                                            color: #1B1F27;
+                                            color: AppPalette.text;
                                             font-size: 13px;
                                             vertical-alignment: center;
                                             overflow: elide;
@@ -2154,6 +2318,8 @@ export component AppWindow inherits Window {
                                 placeholder: root.t-search-placeholder;
                                 active: root.search-input-enabled;
                                 text <=> root.search-query-text;
+                                focus-requested: root.search-focus-pending && root.active-tab == 2 && !root.search-mode-duplicates;
+                                focus-finished => { root.search-focus-pending = false; }
                                 changed(t) => {
                                     root.search-query-changed(t);
                                 }
@@ -2189,7 +2355,7 @@ export component AppWindow inherits Window {
 
                             Text {
                                 text: root.t-search-mode;
-                                color: #5D6675;
+                                color: AppPalette.muted;
                                 font-size: 13px;
                                 vertical-alignment: center;
                             }
@@ -2228,7 +2394,7 @@ export component AppWindow inherits Window {
 
                             Text {
                                 text: root.t-search-words;
-                                color: #5D6675;
+                                color: AppPalette.muted;
                                 font-size: 13px;
                                 vertical-alignment: center;
                             }
@@ -2283,7 +2449,7 @@ export component AppWindow inherits Window {
 
                             Text {
                                 text: root.t-search-type;
-                                color: #5D6675;
+                                color: AppPalette.muted;
                                 font-size: 13px;
                                 vertical-alignment: center;
                             }
@@ -2293,16 +2459,16 @@ export component AppWindow inherits Window {
                                 height: 32px;
                                 border-radius: 6px;
                                 border-width: 1px;
-                                border-color: #D8DCE3;
-                                background: root.search-input-enabled ? #FFFFFF : #F3F4F6;
+                                border-color: AppPalette.border;
+                                background: root.search-input-enabled ? AppPalette.surface : AppPalette.surface-muted;
 
                                 Text {
                                     x: 10px;
                                     y: 0;
                                     width: parent.width - 34px;
                                     height: parent.height;
-                                    text: root.search-type-text == "" ? "—" : root.search-type-text;
-                                    color: root.search-input-enabled ? #1B1F27 : #9AA3B2;
+                                    text: root.search-type-text == "" ? "вЂ”" : root.search-type-text;
+                                    color: root.search-input-enabled ? AppPalette.text : AppPalette.subtle;
                                     font-size: 13px;
                                     vertical-alignment: center;
                                     overflow: elide;
@@ -2314,7 +2480,7 @@ export component AppWindow inherits Window {
                                     width: 18px;
                                     height: parent.height;
                                     text: "v";
-                                    color: #5D6675;
+                                    color: AppPalette.muted;
                                     font-size: 13px;
                                     horizontal-alignment: center;
                                     vertical-alignment: center;
@@ -2332,7 +2498,7 @@ export component AppWindow inherits Window {
 
                             Text {
                                 text: root.t-search-extensions;
-                                color: #5D6675;
+                                color: AppPalette.muted;
                                 font-size: 13px;
                                 vertical-alignment: center;
                             }
@@ -2349,7 +2515,7 @@ export component AppWindow inherits Window {
 
                             Text {
                                 text: root.t-search-date;
-                                color: #5D6675;
+                                color: AppPalette.muted;
                                 font-size: 13px;
                                 vertical-alignment: center;
                             }
@@ -2365,8 +2531,8 @@ export component AppWindow inherits Window {
                             }
 
                             Text {
-                                text: "–";
-                                color: #5D6675;
+                                text: "вЂ“";
+                                color: AppPalette.muted;
                                 font-size: 13px;
                                 vertical-alignment: center;
                             }
@@ -2383,7 +2549,7 @@ export component AppWindow inherits Window {
 
                             Text {
                                 text: root.t-search-size;
-                                color: #5D6675;
+                                color: AppPalette.muted;
                                 font-size: 13px;
                                 vertical-alignment: center;
                             }
@@ -2399,8 +2565,8 @@ export component AppWindow inherits Window {
                             }
 
                             Text {
-                                text: "–";
-                                color: #5D6675;
+                                text: "вЂ“";
+                                color: AppPalette.muted;
                                 font-size: 13px;
                                 vertical-alignment: center;
                             }
@@ -2420,10 +2586,10 @@ export component AppWindow inherits Window {
                         if root.search-type-open && root.search-input-enabled && root.search-type-items.length > 0 : Rectangle {
                             horizontal-stretch: 1;
                             height: min(190px, 12px + root.search-type-items.length * 28px);
-                            background: #FFFFFF;
+                            background: AppPalette.surface;
                             border-radius: 6px;
                             border-width: 1px;
-                            border-color: #D8DCE3;
+                            border-color: AppPalette.border;
 
                             ScrollView {
                                 width: 100%;
@@ -2438,7 +2604,7 @@ export component AppWindow inherits Window {
                                     for item[i] in root.search-type-items : Rectangle {
                                         height: 26px;
                                         border-radius: 4px;
-                                        background: root.search-type-index == i ? #EFF6FF : transparent;
+                                        background: root.search-type-index == i ? AppPalette.accent-soft : transparent;
 
                                         Text {
                                             x: 8px;
@@ -2446,7 +2612,7 @@ export component AppWindow inherits Window {
                                             width: parent.width - 16px;
                                             height: parent.height;
                                             text: item;
-                                            color: #1B1F27;
+                                            color: AppPalette.text;
                                             font-size: 13px;
                                             vertical-alignment: center;
                                             overflow: elide;
@@ -2481,7 +2647,7 @@ export component AppWindow inherits Window {
 
                             Text {
                                 text: root.search-ocr-hint;
-                                color: root.search-ocr-hint-kind == 2 ? #B45309 : #5D6675;
+                                color: root.search-ocr-hint-kind == 2 ? AppPalette.warning : AppPalette.muted;
                                 font-size: 12px;
                                 horizontal-stretch: 1;
                                 vertical-alignment: center;
@@ -2491,7 +2657,7 @@ export component AppWindow inherits Window {
 
                         if root.search-slow-hint : Text {
                             text: root.t-search-slow-hint;
-                            color: #B45309;
+                            color: AppPalette.warning;
                             font-size: 12px;
                             wrap: word-wrap;
                         }
@@ -2499,7 +2665,7 @@ export component AppWindow inherits Window {
                         // Index status + progress
                         if root.search-index-status != "" : Text {
                             text: root.search-index-status;
-                            color: #5D6675;
+                            color: AppPalette.muted;
                             font-size: 12px;
                             overflow: elide;
                         }
@@ -2507,25 +2673,25 @@ export component AppWindow inherits Window {
                         if root.search-busy : Rectangle {
                             height: 6px;
                             border-radius: 3px;
-                            background: #E5E7EB;
+                            background: AppPalette.separator;
 
                             Rectangle {
                                 width: parent.width * root.search-progress;
                                 border-radius: 3px;
-                                background: #2563EB;
+                                background: AppPalette.accent;
                             }
                         }
 
                         if root.search-progress-text != "" : Text {
                             text: root.search-progress-text;
-                            color: #5D6675;
+                            color: AppPalette.muted;
                             font-size: 12px;
                             overflow: elide;
                         }
 
                         if root.search-error-text != "" : Text {
                             text: root.search-error-text;
-                            color: #B91C1C;
+                            color: AppPalette.danger;
                             font-size: 13px;
                             font-weight: 600;
                             wrap: word-wrap;
@@ -2533,7 +2699,7 @@ export component AppWindow inherits Window {
 
                         if root.search-result-text != "" : Text {
                             text: root.search-result-text;
-                            color: root.search-result-kind == 3 ? #B91C1C : (root.search-result-kind == 2 ? #B45309 : #15803D);
+                            color: root.search-result-kind == 3 ? AppPalette.danger : (root.search-result-kind == 2 ? AppPalette.warning : AppPalette.success);
                             font-size: 13px;
                             font-weight: 600;
                             wrap: word-wrap;
@@ -2542,10 +2708,10 @@ export component AppWindow inherits Window {
                         // Results card
                         Rectangle {
                             vertical-stretch: 1;
-                            background: #FFFFFF;
+                            background: AppPalette.surface;
                             border-radius: 6px;
                             border-width: 1px;
-                            border-color: #D8DCE3;
+                            border-color: AppPalette.border;
 
                             VerticalLayout {
                                 width: parent.width;
@@ -2558,7 +2724,7 @@ export component AppWindow inherits Window {
 
                                     Text {
                                         text: root.search-results-title;
-                                        color: #1B1F27;
+                                        color: AppPalette.text;
                                         font-size: 15px;
                                         font-weight: 600;
                                         horizontal-stretch: 1;
@@ -2595,10 +2761,10 @@ export component AppWindow inherits Window {
 
                                 Rectangle {
                                     vertical-stretch: 1;
-                                    background: #FFFFFF;
+                                    background: AppPalette.surface;
                                     border-radius: 4px;
                                     border-width: 1px;
-                                    border-color: #E5E7EB;
+                                    border-color: AppPalette.separator;
 
                                     if root.search-rows.length == 0 : VerticalLayout {
                                         width: 100%;
@@ -2609,7 +2775,7 @@ export component AppWindow inherits Window {
 
                                         Text {
                                             text: root.search-empty-text;
-                                            color: #5D6675;
+                                            color: AppPalette.muted;
                                             font-size: 14px;
                                             wrap: word-wrap;
                                             horizontal-alignment: center;
@@ -2641,7 +2807,7 @@ export component AppWindow inherits Window {
                                             Rectangle {
                                                 width: 100%;
                                                 height: 28px;
-                                                background: #EEF1F5;
+                                                background: AppPalette.header-bg;
 
                                                 HorizontalLayout {
                                                     width: 100%;
@@ -2650,17 +2816,17 @@ export component AppWindow inherits Window {
                                                     spacing: 6px;
                                                     alignment: center;
 
-                                                    Text { text: root.t-search-col-name-path; width: 360px; horizontal-alignment: left; color: #5D6675; font-size: 12px; font-weight: 600; overflow: elide; }
-                                                    Text { text: root.t-overview-col-type; width: 150px; horizontal-alignment: left; color: #5D6675; font-size: 12px; font-weight: 600; overflow: elide; }
-                                                    Text { text: root.t-overview-col-size; width: 80px; color: #5D6675; font-size: 12px; font-weight: 600; horizontal-alignment: right; overflow: elide; }
-                                                    Text { text: root.t-search-col-snippet; width: 500px; horizontal-alignment: left; color: #5D6675; font-size: 12px; font-weight: 600; overflow: elide; }
+                                                    Text { text: root.t-search-col-name-path; width: 360px; horizontal-alignment: left; color: AppPalette.muted; font-size: 12px; font-weight: 600; overflow: elide; }
+                                                    Text { text: root.t-overview-col-type; width: 150px; horizontal-alignment: left; color: AppPalette.muted; font-size: 12px; font-weight: 600; overflow: elide; }
+                                                    Text { text: root.t-overview-col-size; width: 80px; color: AppPalette.muted; font-size: 12px; font-weight: 600; horizontal-alignment: right; overflow: elide; }
+                                                    Text { text: root.t-search-col-snippet; width: 500px; horizontal-alignment: left; color: AppPalette.muted; font-size: 12px; font-weight: 600; overflow: elide; }
                                                 }
                                             }
 
                                             for row[idx] in root.search-rows : Rectangle {
                                                 width: 100%;
                                                 height: 46px;
-                                                background: root.search-selected-index == idx ? #EFF6FF : (Math.mod(idx, 2) == 0 ? #FFFFFF : #FAFBFC);
+                                                background: root.search-selected-index == idx ? AppPalette.accent-soft : (Math.mod(idx, 2) == 0 ? AppPalette.surface : AppPalette.row-alt);
 
                                                 HorizontalLayout {
                                                     width: 100%;
@@ -2687,16 +2853,16 @@ export component AppWindow inherits Window {
                                                                 spacing: 0;
                                                                 alignment: start;
 
-                                                                Text { text: row.name0; color: root.search-selected-index == idx ? #1D4ED8 : #1B1F27; font-weight: root.search-selected-index == idx ? 600 : 400; font-size: 13px; }
-                                                                Text { text: row.name1; color: #1D4ED8; font-weight: 700; font-size: 13px; }
-                                                                Text { text: row.name2; color: root.search-selected-index == idx ? #1D4ED8 : #1B1F27; font-weight: root.search-selected-index == idx ? 600 : 400; font-size: 13px; }
-                                                                Text { text: row.name3; color: #1D4ED8; font-weight: 700; font-size: 13px; }
-                                                                Text { text: row.name4; color: root.search-selected-index == idx ? #1D4ED8 : #1B1F27; font-weight: root.search-selected-index == idx ? 600 : 400; font-size: 13px; }
+                                                                Text { text: row.name0; color: root.search-selected-index == idx ? AppPalette.accent-strong : AppPalette.text; font-weight: root.search-selected-index == idx ? 600 : 400; font-size: 13px; }
+                                                                Text { text: row.name1; color: AppPalette.accent-strong; font-weight: 700; font-size: 13px; }
+                                                                Text { text: row.name2; color: root.search-selected-index == idx ? AppPalette.accent-strong : AppPalette.text; font-weight: root.search-selected-index == idx ? 600 : 400; font-size: 13px; }
+                                                                Text { text: row.name3; color: AppPalette.accent-strong; font-weight: 700; font-size: 13px; }
+                                                                Text { text: row.name4; color: root.search-selected-index == idx ? AppPalette.accent-strong : AppPalette.text; font-weight: root.search-selected-index == idx ? 600 : 400; font-size: 13px; }
                                                             }
 
                                                             Text {
                                                                 text: row.path;
-                                                                color: #9AA3B2;
+                                                                color: AppPalette.subtle;
                                                                 font-size: 11px;
                                                                 overflow: elide;
                                                             }
@@ -2707,7 +2873,7 @@ export component AppWindow inherits Window {
                                                         text: row.kind;
                                                         width: 150px;
                                                         horizontal-alignment: left;
-                                                        color: #5D6675;
+                                                        color: AppPalette.muted;
                                                         font-size: 12px;
                                                         overflow: elide;
                                                     }
@@ -2715,7 +2881,7 @@ export component AppWindow inherits Window {
                                                     Text {
                                                         text: row.size;
                                                         width: 80px;
-                                                        color: #5D6675;
+                                                        color: AppPalette.muted;
                                                         font-size: 12px;
                                                         horizontal-alignment: right;
                                                         overflow: elide;
@@ -2733,11 +2899,11 @@ export component AppWindow inherits Window {
                                                             spacing: 0;
                                                             alignment: start;
 
-                                                            Text { text: row.snippet0; color: #5D6675; font-size: 12px; vertical-alignment: center; }
-                                                            Text { text: row.snippet1; color: #1D4ED8; font-weight: 700; font-size: 12px; vertical-alignment: center; }
-                                                            Text { text: row.snippet2; color: #5D6675; font-size: 12px; vertical-alignment: center; }
-                                                            Text { text: row.snippet3; color: #1D4ED8; font-weight: 700; font-size: 12px; vertical-alignment: center; }
-                                                            Text { text: row.snippet4; color: #5D6675; font-size: 12px; vertical-alignment: center; }
+                                                            Text { text: row.snippet0; color: AppPalette.muted; font-size: 12px; vertical-alignment: center; }
+                                                            Text { text: row.snippet1; color: AppPalette.accent-strong; font-weight: 700; font-size: 12px; vertical-alignment: center; }
+                                                            Text { text: row.snippet2; color: AppPalette.muted; font-size: 12px; vertical-alignment: center; }
+                                                            Text { text: row.snippet3; color: AppPalette.accent-strong; font-weight: 700; font-size: 12px; vertical-alignment: center; }
+                                                            Text { text: row.snippet4; color: AppPalette.muted; font-size: 12px; vertical-alignment: center; }
                                                         }
                                                     }
                                                 }
@@ -2759,7 +2925,7 @@ export component AppWindow inherits Window {
 
                                     Text {
                                         text: root.search-note-text;
-                                        color: #9AA3B2;
+                                        color: AppPalette.subtle;
                                         font-size: 12px;
                                         horizontal-stretch: 1;
                                         vertical-alignment: center;
@@ -2785,7 +2951,7 @@ export component AppWindow inherits Window {
 
                             Text {
                                 text: root.t-dup-hint;
-                                color: #5D6675;
+                                color: AppPalette.muted;
                                 font-size: 12px;
                                 wrap: word-wrap;
                             }
@@ -2793,25 +2959,25 @@ export component AppWindow inherits Window {
                             if root.search-busy : Rectangle {
                                 height: 6px;
                                 border-radius: 3px;
-                                background: #E5E7EB;
+                                background: AppPalette.separator;
 
                                 Rectangle {
                                     width: parent.width * root.search-progress;
                                     border-radius: 3px;
-                                    background: #2563EB;
+                                    background: AppPalette.accent;
                                 }
                             }
 
                             if root.search-progress-text != "" : Text {
                                 text: root.search-progress-text;
-                                color: #5D6675;
+                                color: AppPalette.muted;
                                 font-size: 12px;
                                 overflow: elide;
                             }
 
                             if root.duplicates-error-text != "" : Text {
                                 text: root.duplicates-error-text;
-                                color: #B91C1C;
+                                color: AppPalette.danger;
                                 font-size: 13px;
                                 font-weight: 600;
                                 wrap: word-wrap;
@@ -2819,7 +2985,7 @@ export component AppWindow inherits Window {
 
                             if root.duplicates-result-text != "" : Text {
                                 text: root.duplicates-result-text;
-                                color: root.duplicates-result-kind == 3 ? #B91C1C : (root.duplicates-result-kind == 2 ? #B45309 : #15803D);
+                                color: root.duplicates-result-kind == 3 ? AppPalette.danger : (root.duplicates-result-kind == 2 ? AppPalette.warning : AppPalette.success);
                                 font-size: 13px;
                                 font-weight: 600;
                                 wrap: word-wrap;
@@ -2827,10 +2993,10 @@ export component AppWindow inherits Window {
 
                             Rectangle {
                                 vertical-stretch: 1;
-                                background: #FFFFFF;
+                                background: AppPalette.surface;
                                 border-radius: 6px;
                                 border-width: 1px;
-                                border-color: #D8DCE3;
+                                border-color: AppPalette.border;
 
                                 VerticalLayout {
                                     width: parent.width;
@@ -2843,7 +3009,7 @@ export component AppWindow inherits Window {
 
                                         Text {
                                             text: root.duplicates-title-text;
-                                            color: #1B1F27;
+                                            color: AppPalette.text;
                                             font-size: 15px;
                                             font-weight: 600;
                                             horizontal-stretch: 1;
@@ -2898,17 +3064,17 @@ export component AppWindow inherits Window {
 
                                     if root.duplicates-summary-text != "" : Text {
                                         text: root.duplicates-summary-text;
-                                        color: #5D6675;
+                                        color: AppPalette.muted;
                                         font-size: 12px;
                                         overflow: elide;
                                     }
 
                                     Rectangle {
                                         vertical-stretch: 1;
-                                        background: #FFFFFF;
+                                        background: AppPalette.surface;
                                         border-radius: 4px;
                                         border-width: 1px;
-                                        border-color: #E5E7EB;
+                                        border-color: AppPalette.separator;
 
                                         if root.duplicates-rows.length == 0 : VerticalLayout {
                                             width: 100%;
@@ -2919,7 +3085,7 @@ export component AppWindow inherits Window {
 
                                             Text {
                                                 text: root.duplicates-empty-text;
-                                                color: #5D6675;
+                                                color: AppPalette.muted;
                                                 font-size: 14px;
                                                 wrap: word-wrap;
                                                 horizontal-alignment: center;
@@ -2951,7 +3117,7 @@ export component AppWindow inherits Window {
                                                 Rectangle {
                                                     width: 100%;
                                                     height: 28px;
-                                                    background: #EEF1F5;
+                                                    background: AppPalette.header-bg;
 
                                                     HorizontalLayout {
                                                         width: 100%;
@@ -2959,16 +3125,16 @@ export component AppWindow inherits Window {
                                                         padding-right: 8px;
                                                         spacing: 6px;
 
-                                                        Text { text: root.t-dup-col-file; width: 400px; horizontal-alignment: left; vertical-alignment: center; color: #5D6675; font-size: 12px; font-weight: 600; overflow: elide; }
-                                                        Text { text: root.t-dup-col-path; horizontal-stretch: 1; horizontal-alignment: left; vertical-alignment: center; color: #5D6675; font-size: 12px; font-weight: 600; overflow: elide; }
-                                                        Text { text: root.t-dup-col-size; width: 120px; color: #5D6675; font-size: 12px; font-weight: 600; horizontal-alignment: right; vertical-alignment: center; overflow: elide; }
+                                                        Text { text: root.t-dup-col-file; width: 400px; horizontal-alignment: left; vertical-alignment: center; color: AppPalette.muted; font-size: 12px; font-weight: 600; overflow: elide; }
+                                                        Text { text: root.t-dup-col-path; horizontal-stretch: 1; horizontal-alignment: left; vertical-alignment: center; color: AppPalette.muted; font-size: 12px; font-weight: 600; overflow: elide; }
+                                                        Text { text: root.t-dup-col-size; width: 120px; color: AppPalette.muted; font-size: 12px; font-weight: 600; horizontal-alignment: right; vertical-alignment: center; overflow: elide; }
                                                     }
                                                 }
 
                                                 for row[idx] in root.duplicates-rows : Rectangle {
                                                     width: 100%;
                                                     height: 32px;
-                                                    background: row.header ? #F1F5F9 : (root.duplicates-selected-index == idx ? #EFF6FF : (Math.mod(idx, 2) == 0 ? #FFFFFF : #FAFBFC));
+                                                    background: row.header ? AppPalette.table-header : (root.duplicates-selected-index == idx ? AppPalette.accent-soft : (Math.mod(idx, 2) == 0 ? AppPalette.surface : AppPalette.row-alt));
 
                                                     HorizontalLayout {
                                                         width: 100%;
@@ -2980,7 +3146,7 @@ export component AppWindow inherits Window {
                                                             text: row.name;
                                                             width: 400px;
                                                             horizontal-alignment: left;
-                                                            color: root.duplicates-selected-index == idx ? #1D4ED8 : #1B1F27;
+                                                            color: root.duplicates-selected-index == idx ? AppPalette.accent-strong : AppPalette.text;
                                                             font-size: 13px;
                                                             font-weight: row.header ? 600 : (root.duplicates-selected-index == idx ? 600 : 400);
                                                             overflow: elide;
@@ -2991,7 +3157,7 @@ export component AppWindow inherits Window {
                                                             text: row.path;
                                                             horizontal-stretch: 1;
                                                             horizontal-alignment: left;
-                                                            color: row.header ? #5D6675 : #5D6675;
+                                                            color: row.header ? AppPalette.muted : AppPalette.muted;
                                                             font-size: 12px;
                                                             overflow: elide;
                                                             vertical-alignment: center;
@@ -3001,7 +3167,7 @@ export component AppWindow inherits Window {
                                                             text: row.size;
                                                             width: 120px;
                                                             horizontal-alignment: right;
-                                                            color: #5D6675;
+                                                            color: AppPalette.muted;
                                                             font-size: 12px;
                                                             overflow: elide;
                                                             vertical-alignment: center;
@@ -3025,7 +3191,7 @@ export component AppWindow inherits Window {
 
                                         Text {
                                             text: root.duplicates-note-text;
-                                            color: #9AA3B2;
+                                            color: AppPalette.subtle;
                                             font-size: 12px;
                                             horizontal-stretch: 1;
                                             vertical-alignment: center;
@@ -3049,7 +3215,7 @@ export component AppWindow inherits Window {
                 if root.active-tab == 3 : Rectangle {
                     width: parent.width;
                     height: parent.height;
-                    background: #F7F8FA;
+                    background: AppPalette.bg;
 
                     HorizontalLayout {
                         padding: 16px;
@@ -3059,10 +3225,10 @@ export component AppWindow inherits Window {
                         Rectangle {
                             width: 280px;
                             vertical-stretch: 1;
-                            background: #FFFFFF;
+                            background: AppPalette.surface;
                             border-radius: 6px;
                             border-width: 1px;
-                            border-color: #D8DCE3;
+                            border-color: AppPalette.border;
 
                             VerticalLayout {
                                 padding: 10px;
@@ -3070,7 +3236,7 @@ export component AppWindow inherits Window {
 
                                 Text {
                                     text: root.t-settings-folders-title;
-                                    color: #1B1F27;
+                                    color: AppPalette.text;
                                     font-size: 15px;
                                     font-weight: 600;
                                 }
@@ -3081,7 +3247,7 @@ export component AppWindow inherits Window {
 
                                     if root.settings-folder-count == 0 : Text {
                                         text: root.t-settings-no-folders;
-                                        color: #5D6675;
+                                        color: AppPalette.muted;
                                         font-size: 12px;
                                         wrap: word-wrap;
                                         width: 100%;
@@ -3099,7 +3265,7 @@ export component AppWindow inherits Window {
                                             for folder[i] in root.folder-items : Rectangle {
                                                 height: 32px;
                                                 border-radius: 4px;
-                                                background: (!root.settings-general && root.settings-folder-index == i) ? #EFF6FF : transparent;
+                                                background: (!root.settings-general && root.settings-folder-index == i) ? AppPalette.accent-soft : transparent;
 
                                                 Text {
                                                     x: 8px;
@@ -3107,7 +3273,7 @@ export component AppWindow inherits Window {
                                                     width: parent.width - 16px;
                                                     height: parent.height;
                                                     text: folder;
-                                                    color: (!root.settings-general && root.settings-folder-index == i) ? #1D4ED8 : #1B1F27;
+                                                    color: (!root.settings-general && root.settings-folder-index == i) ? AppPalette.accent-strong : AppPalette.text;
                                                     font-size: 13px;
                                                     font-weight: (!root.settings-general && root.settings-folder-index == i) ? 600 : 400;
                                                     vertical-alignment: center;
@@ -3128,13 +3294,13 @@ export component AppWindow inherits Window {
 
                                 Rectangle {
                                     height: 1px;
-                                    background: #E5E7EB;
+                                    background: AppPalette.separator;
                                 }
 
                                 Rectangle {
                                     height: 32px;
                                     border-radius: 4px;
-                                    background: root.settings-general ? #EFF6FF : transparent;
+                                    background: root.settings-general ? AppPalette.accent-soft : transparent;
 
                                     Text {
                                         x: 8px;
@@ -3142,7 +3308,7 @@ export component AppWindow inherits Window {
                                         width: parent.width - 16px;
                                         height: parent.height;
                                         text: root.t-settings-general;
-                                        color: root.settings-general ? #1D4ED8 : #1B1F27;
+                                        color: root.settings-general ? AppPalette.accent-strong : AppPalette.text;
                                         font-size: 13px;
                                         font-weight: root.settings-general ? 600 : 400;
                                         vertical-alignment: center;
@@ -3163,10 +3329,10 @@ export component AppWindow inherits Window {
                         Rectangle {
                             horizontal-stretch: 1;
                             vertical-stretch: 1;
-                            background: #FFFFFF;
+                            background: AppPalette.surface;
                             border-radius: 6px;
                             border-width: 1px;
-                            border-color: #D8DCE3;
+                            border-color: AppPalette.border;
 
                             // General settings
                             if root.settings-general : ScrollView {
@@ -3179,8 +3345,8 @@ export component AppWindow inherits Window {
                                     spacing: 10px;
                                     alignment: start;
 
-                                    Text { text: root.t-settings-interface; color: #1B1F27; font-size: 16px; font-weight: 600; }
-                                    Text { text: root.t-settings-language; color: #5D6675; font-size: 13px; }
+                                    Text { text: root.t-settings-interface; color: AppPalette.text; font-size: 16px; font-weight: 600; }
+                                    Text { text: root.t-settings-language; color: AppPalette.muted; font-size: 13px; }
                                     HorizontalLayout {
                                         spacing: 6px;
                                         alignment: start;
@@ -3192,10 +3358,24 @@ export component AppWindow inherits Window {
                                         }
                                     }
 
-                                    Rectangle { height: 1px; background: #E5E7EB; }
+                                    Text { text: root.t-settings-theme; color: AppPalette.muted; font-size: 13px; }
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        alignment: start;
+                                        for t[i] in root.theme-items : OptionButton {
+                                            label: t;
+                                            width: 150px;
+                                            selected: root.settings-theme-index == i;
+                                            clicked => { root.theme-selected(i); }
+                                        }
+                                    }
 
-                                    Text { text: root.t-settings-logging; color: #1B1F27; font-size: 16px; font-weight: 600; }
-                                    Text { text: root.t-settings-log-level; color: #5D6675; font-size: 13px; }
+                                    Text { text: root.t-settings-shortcuts; color: AppPalette.muted; font-size: 12px; wrap: word-wrap; }
+
+                                    Rectangle { height: 1px; background: AppPalette.separator; }
+
+                                    Text { text: root.t-settings-logging; color: AppPalette.text; font-size: 16px; font-weight: 600; }
+                                    Text { text: root.t-settings-log-level; color: AppPalette.muted; font-size: 13px; }
                                     HorizontalLayout {
                                         spacing: 6px;
                                         alignment: start;
@@ -3206,27 +3386,27 @@ export component AppWindow inherits Window {
                                             clicked => { root.log-level-selected(i); }
                                         }
                                     }
-                                    Text { text: root.settings-log-hint-text; color: #5D6675; font-size: 12px; wrap: word-wrap; }
+                                    Text { text: root.settings-log-hint-text; color: AppPalette.muted; font-size: 12px; wrap: word-wrap; }
 
-                                    Rectangle { height: 1px; background: #E5E7EB; }
+                                    Rectangle { height: 1px; background: AppPalette.separator; }
 
-                                    Text { text: root.t-settings-data; color: #1B1F27; font-size: 16px; font-weight: 600; }
-                                    Text { text: root.t-settings-data-dir; color: #5D6675; font-size: 13px; }
-                                    Text { text: root.settings-data-dir-text; color: #1B1F27; font-size: 13px; wrap: word-wrap; }
-                                    Text { text: root.t-settings-data-hint; color: #5D6675; font-size: 12px; wrap: word-wrap; }
+                                    Text { text: root.t-settings-data; color: AppPalette.text; font-size: 16px; font-weight: 600; }
+                                    Text { text: root.t-settings-data-dir; color: AppPalette.muted; font-size: 13px; }
+                                    Text { text: root.settings-data-dir-text; color: AppPalette.text; font-size: 13px; wrap: word-wrap; }
+                                    Text { text: root.t-settings-data-hint; color: AppPalette.muted; font-size: 12px; wrap: word-wrap; }
 
-                                    Rectangle { height: 1px; background: #E5E7EB; }
+                                    Rectangle { height: 1px; background: AppPalette.separator; }
 
-                                    Text { text: root.t-settings-about; color: #1B1F27; font-size: 16px; font-weight: 600; }
-                                    Text { text: root.settings-about-text; color: #1B1F27; font-size: 13px; wrap: word-wrap; }
-                                    Text { text: root.t-only-move; color: #15803D; font-size: 12px; }
+                                    Text { text: root.t-settings-about; color: AppPalette.text; font-size: 16px; font-weight: 600; }
+                                    Text { text: root.settings-about-text; color: AppPalette.text; font-size: 13px; wrap: word-wrap; }
+                                    Text { text: root.t-only-move; color: AppPalette.success; font-size: 12px; }
                                 }
                             }
 
                             // No selection / no folders
                             if !root.settings-general && !root.settings-has-folder : Text {
                                 text: root.settings-folder-count == 0 ? root.t-settings-no-folders : root.t-settings-select-folder;
-                                color: #5D6675;
+                                color: AppPalette.muted;
                                 font-size: 14px;
                                 wrap: word-wrap;
                                 horizontal-alignment: center;
@@ -3247,11 +3427,11 @@ export component AppWindow inherits Window {
                                     alignment: start;
 
                                     // Path
-                                    Text { text: root.t-settings-path; color: #5D6675; font-size: 12px; font-weight: 600; }
-                                    Text { text: root.settings-path-text; color: #1B1F27; font-size: 14px; font-weight: 600; wrap: word-wrap; }
+                                    Text { text: root.t-settings-path; color: AppPalette.muted; font-size: 12px; font-weight: 600; }
+                                    Text { text: root.settings-path-text; color: AppPalette.text; font-size: 14px; font-weight: 600; wrap: word-wrap; }
                                     Text {
                                         text: root.settings-guard-text;
-                                        color: root.settings-guard-kind == 1 ? #15803D : (root.settings-guard-kind == 2 ? #B45309 : #B91C1C);
+                                        color: root.settings-guard-kind == 1 ? AppPalette.success : (root.settings-guard-kind == 2 ? AppPalette.warning : AppPalette.danger);
                                         font-size: 13px;
                                         font-weight: 600;
                                         wrap: word-wrap;
@@ -3259,22 +3439,22 @@ export component AppWindow inherits Window {
 
                                     if root.admin-warning-text != "" : Text {
                                         text: root.admin-warning-text;
-                                        color: #B45309;
+                                        color: AppPalette.warning;
                                         font-size: 12px;
                                         wrap: word-wrap;
                                     }
 
                                     if root.settings-missing : Text {
                                         text: root.t-settings-folder-missing;
-                                        color: #B45309;
+                                        color: AppPalette.warning;
                                         font-size: 12px;
                                         wrap: word-wrap;
                                     }
 
-                                    Rectangle { height: 1px; background: #E5E7EB; }
+                                    Rectangle { height: 1px; background: AppPalette.separator; }
 
                                     // Date source
-                                    Text { text: root.t-settings-date; color: #1B1F27; font-size: 13px; font-weight: 600; }
+                                    Text { text: root.t-settings-date; color: AppPalette.text; font-size: 13px; font-weight: 600; }
                                     HorizontalLayout {
                                         spacing: 6px;
                                         alignment: start;
@@ -3286,10 +3466,10 @@ export component AppWindow inherits Window {
                                             clicked => { root.settings-date-selected(i); }
                                         }
                                     }
-                                    Text { text: root.t-settings-date-hint; color: #5D6675; font-size: 12px; wrap: word-wrap; }
+                                    Text { text: root.t-settings-date-hint; color: AppPalette.muted; font-size: 12px; wrap: word-wrap; }
 
                                     // Conflicts
-                                    Text { text: root.t-settings-conflicts; color: #1B1F27; font-size: 13px; font-weight: 600; }
+                                    Text { text: root.t-settings-conflicts; color: AppPalette.text; font-size: 13px; font-weight: 600; }
                                     HorizontalLayout {
                                         spacing: 6px;
                                         alignment: start;
@@ -3309,19 +3489,19 @@ export component AppWindow inherits Window {
                                         active: !root.busy;
                                         toggled => { root.settings-move-subfolders-toggled(); }
                                     }
-                                    Text { text: root.t-settings-move-subfolders-hint; color: #5D6675; font-size: 12px; wrap: word-wrap; }
+                                    Text { text: root.t-settings-move-subfolders-hint; color: AppPalette.muted; font-size: 12px; wrap: word-wrap; }
 
-                                    Rectangle { height: 1px; background: #E5E7EB; }
+                                    Rectangle { height: 1px; background: AppPalette.separator; }
 
                                     // Filters: manual patterns + predefined type groups
-                                    Text { text: root.t-settings-filters; color: #1B1F27; font-size: 13px; font-weight: 600; }
+                                    Text { text: root.t-settings-filters; color: AppPalette.text; font-size: 13px; font-weight: 600; }
 
                                     // Include filter
                                     HorizontalLayout {
                                         spacing: 8px;
                                         Text {
                                             text: root.t-settings-include-globs;
-                                            color: #5D6675;
+                                            color: AppPalette.muted;
                                             font-size: 12px;
                                             horizontal-stretch: 1;
                                             vertical-alignment: center;
@@ -3397,7 +3577,7 @@ export component AppWindow inherits Window {
                                     }
                                     if root.settings-include-error != "" : Text {
                                         text: root.settings-include-error;
-                                        color: #B91C1C;
+                                        color: AppPalette.danger;
                                         font-size: 12px;
                                         wrap: word-wrap;
                                     }
@@ -3407,7 +3587,7 @@ export component AppWindow inherits Window {
                                         spacing: 8px;
                                         Text {
                                             text: root.t-settings-exclude-globs;
-                                            color: #5D6675;
+                                            color: AppPalette.muted;
                                             font-size: 12px;
                                             horizontal-stretch: 1;
                                             vertical-alignment: center;
@@ -3483,23 +3663,23 @@ export component AppWindow inherits Window {
                                     }
                                     if root.settings-exclude-error != "" : Text {
                                         text: root.settings-exclude-error;
-                                        color: #B91C1C;
+                                        color: AppPalette.danger;
                                         font-size: 12px;
                                         wrap: word-wrap;
                                     }
-                                    Text { text: root.t-settings-filters-hint; color: #5D6675; font-size: 12px; wrap: word-wrap; }
+                                    Text { text: root.t-settings-filters-hint; color: AppPalette.muted; font-size: 12px; wrap: word-wrap; }
 
-                                    Rectangle { height: 1px; background: #E5E7EB; }
+                                    Rectangle { height: 1px; background: AppPalette.separator; }
 
                                     // Search settings
-                                    Text { text: root.t-settings-search; color: #1B1F27; font-size: 13px; font-weight: 600; }
+                                    Text { text: root.t-settings-search; color: AppPalette.text; font-size: 13px; font-weight: 600; }
                                     CheckRow {
                                         label: root.t-settings-index-content;
                                         checked: root.settings-index-content;
                                         active: !root.busy;
                                         toggled => { root.settings-index-content-toggled(); }
                                     }
-                                    Text { text: root.t-settings-index-hint; color: #5D6675; font-size: 12px; wrap: word-wrap; }
+                                    Text { text: root.t-settings-index-hint; color: AppPalette.muted; font-size: 12px; wrap: word-wrap; }
                                     HorizontalLayout {
                                         spacing: 16px;
                                         alignment: start;
@@ -3507,7 +3687,7 @@ export component AppWindow inherits Window {
                                         VerticalLayout {
                                             width: 220px;
                                             spacing: 3px;
-                                            Text { text: root.t-settings-max-size; color: #5D6675; font-size: 12px; }
+                                            Text { text: root.t-settings-max-size; color: AppPalette.muted; font-size: 12px; }
                                             TextField {
                                                 text <=> root.settings-max-size-text;
                                                 active: !root.busy;
@@ -3518,7 +3698,7 @@ export component AppWindow inherits Window {
                                         VerticalLayout {
                                             width: 220px;
                                             spacing: 3px;
-                                            Text { text: root.t-settings-max-text; color: #5D6675; font-size: 12px; }
+                                            Text { text: root.t-settings-max-text; color: AppPalette.muted; font-size: 12px; }
                                             TextField {
                                                 text <=> root.settings-max-text-text;
                                                 active: !root.busy;
@@ -3528,13 +3708,13 @@ export component AppWindow inherits Window {
                                     }
                                     if root.settings-max-size-error != "" : Text {
                                         text: root.settings-max-size-error;
-                                        color: #B91C1C;
+                                        color: AppPalette.danger;
                                         font-size: 12px;
                                         wrap: word-wrap;
                                     }
                                     if root.settings-max-text-error != "" : Text {
                                         text: root.settings-max-text-error;
-                                        color: #B91C1C;
+                                        color: AppPalette.danger;
                                         font-size: 12px;
                                         wrap: word-wrap;
                                     }
@@ -3556,15 +3736,15 @@ export component AppWindow inherits Window {
                                     }
                                     Text {
                                         text: root.settings-ocr-status;
-                                        color: root.settings-ocr-status-kind == 2 ? #B45309 : #5D6675;
+                                        color: root.settings-ocr-status-kind == 2 ? AppPalette.warning : AppPalette.muted;
                                         font-size: 12px;
                                         wrap: word-wrap;
                                     }
 
-                                    Rectangle { height: 1px; background: #E5E7EB; }
+                                    Rectangle { height: 1px; background: AppPalette.separator; }
 
                                     // Autostart and scheduled headless sorting (T-016)
-                                    Text { text: root.t-settings-autosort; color: #1B1F27; font-size: 13px; font-weight: 600; }
+                                    Text { text: root.t-settings-autosort; color: AppPalette.text; font-size: 13px; font-weight: 600; }
                                     CheckRow {
                                         label: root.t-settings-autosort-enabled;
                                         checked: root.settings-autosort-enabled;
@@ -3590,7 +3770,7 @@ export component AppWindow inherits Window {
                                         }
                                         Text {
                                             text: root.t-settings-autosort-schedule-label;
-                                            color: #5D6675;
+                                            color: AppPalette.muted;
                                             font-size: 12px;
                                             vertical-alignment: center;
                                         }
@@ -3603,28 +3783,28 @@ export component AppWindow inherits Window {
                                     }
                                     if root.settings-autosort-schedule-error != "" : Text {
                                         text: root.settings-autosort-schedule-error;
-                                        color: #B91C1C;
+                                        color: AppPalette.danger;
                                         font-size: 12px;
                                         wrap: word-wrap;
                                     }
                                     Text {
                                         text: root.t-settings-autosort-hint;
-                                        color: #5D6675;
+                                        color: AppPalette.muted;
                                         font-size: 12px;
                                         wrap: word-wrap;
                                     }
                                     if root.settings-autosort-status != "" : Text {
                                         text: root.settings-autosort-status;
-                                        color: root.settings-autosort-status-kind == 3 ? #B91C1C : (root.settings-autosort-status-kind == 1 ? #15803D : #5D6675);
+                                        color: root.settings-autosort-status-kind == 3 ? AppPalette.danger : (root.settings-autosort-status-kind == 1 ? AppPalette.success : AppPalette.muted);
                                         font-size: 12px;
                                         font-weight: 600;
                                         wrap: word-wrap;
                                     }
 
-                                    Rectangle { height: 1px; background: #E5E7EB; }
+                                    Rectangle { height: 1px; background: AppPalette.separator; }
 
                                     // Folder language
-                                    Text { text: root.t-settings-folder-lang; color: #1B1F27; font-size: 13px; font-weight: 600; }
+                                    Text { text: root.t-settings-folder-lang; color: AppPalette.text; font-size: 13px; font-weight: 600; }
                                     HorizontalLayout {
                                         spacing: 6px;
                                         alignment: start;
@@ -3638,12 +3818,12 @@ export component AppWindow inherits Window {
                                     }
                                     if root.settings-lang-mismatch : Text {
                                         text: root.t-settings-lang-mismatch;
-                                        color: #B45309;
+                                        color: AppPalette.warning;
                                         font-size: 12px;
                                         wrap: word-wrap;
                                     }
 
-                                    Rectangle { height: 1px; background: #E5E7EB; }
+                                    Rectangle { height: 1px; background: AppPalette.separator; }
 
                                     // Footer actions
                                     HorizontalLayout {
@@ -3663,7 +3843,7 @@ export component AppWindow inherits Window {
                                         Rectangle { horizontal-stretch: 1; }
                                         if root.settings-status-text != "" : Text {
                                             text: root.settings-status-text;
-                                            color: root.settings-status-kind == 1 ? #15803D : (root.settings-status-kind == 2 ? #B45309 : #B91C1C);
+                                            color: root.settings-status-kind == 1 ? AppPalette.success : (root.settings-status-kind == 2 ? AppPalette.warning : AppPalette.danger);
                                             font-size: 12px;
                                             font-weight: 600;
                                             vertical-alignment: center;
@@ -3679,7 +3859,7 @@ export component AppWindow inherits Window {
                 if root.active-tab == 4 : Rectangle {
                     width: parent.width;
                     height: parent.height;
-                    background: #F7F8FA;
+                    background: AppPalette.bg;
 
                     VerticalLayout {
                         width: parent.width;
@@ -3693,7 +3873,7 @@ export component AppWindow inherits Window {
 
                             Text {
                                 text: root.t-journal-folder;
-                                color: #5D6675;
+                                color: AppPalette.muted;
                                 font-size: 13px;
                                 width: 48px;
                             }
@@ -3703,16 +3883,16 @@ export component AppWindow inherits Window {
                                 height: 32px;
                                 border-radius: 6px;
                                 border-width: 1px;
-                                border-color: #D8DCE3;
-                                background: root.busy ? #F3F4F6 : #FFFFFF;
+                                border-color: AppPalette.border;
+                                background: root.busy ? AppPalette.surface-muted : AppPalette.surface;
 
                                 Text {
                                     x: 10px;
                                     y: 0;
                                     width: parent.width - 34px;
                                     height: parent.height;
-                                    text: root.journal-filter-text == "" ? "—" : root.journal-filter-text;
-                                    color: root.busy ? #9AA3B2 : #1B1F27;
+                                    text: root.journal-filter-text == "" ? "вЂ”" : root.journal-filter-text;
+                                    color: root.busy ? AppPalette.subtle : AppPalette.text;
                                     font-size: 13px;
                                     vertical-alignment: center;
                                     overflow: elide;
@@ -3724,7 +3904,7 @@ export component AppWindow inherits Window {
                                     width: 18px;
                                     height: parent.height;
                                     text: "v";
-                                    color: #5D6675;
+                                    color: AppPalette.muted;
                                     font-size: 13px;
                                     horizontal-alignment: center;
                                     vertical-alignment: center;
@@ -3764,10 +3944,10 @@ export component AppWindow inherits Window {
                         if root.journal-filter-open && !root.busy && root.journal-filter-items.length > 0 : Rectangle {
                             horizontal-stretch: 1;
                             height: min(170px, 12px + root.journal-filter-items.length * 30px);
-                            background: #FFFFFF;
+                            background: AppPalette.surface;
                             border-radius: 6px;
                             border-width: 1px;
-                            border-color: #D8DCE3;
+                            border-color: AppPalette.border;
 
                             ScrollView {
                                 width: 100%;
@@ -3782,7 +3962,7 @@ export component AppWindow inherits Window {
                                     for item[i] in root.journal-filter-items : Rectangle {
                                         height: 28px;
                                         border-radius: 4px;
-                                        background: root.journal-filter-index == i ? #EFF6FF : transparent;
+                                        background: root.journal-filter-index == i ? AppPalette.accent-soft : transparent;
 
                                         Text {
                                             x: 8px;
@@ -3790,7 +3970,7 @@ export component AppWindow inherits Window {
                                             width: parent.width - 16px;
                                             height: parent.height;
                                             text: item;
-                                            color: #1B1F27;
+                                            color: AppPalette.text;
                                             font-size: 13px;
                                             vertical-alignment: center;
                                             overflow: elide;
@@ -3812,17 +3992,17 @@ export component AppWindow inherits Window {
                         if root.journal-undo-busy : Rectangle {
                             height: 6px;
                             border-radius: 3px;
-                            background: #E5E7EB;
+                            background: AppPalette.separator;
 
                             Rectangle {
                                 width: parent.width * root.progress;
                                 border-radius: 3px;
-                                background: #2563EB;
+                                background: AppPalette.accent;
                             }
                         }
                         if root.journal-undo-busy && root.progress-text != "" : Text {
                             text: root.progress-text;
-                            color: #5D6675;
+                            color: AppPalette.muted;
                             font-size: 12px;
                             overflow: elide;
                         }
@@ -3830,7 +4010,7 @@ export component AppWindow inherits Window {
                         // Persistent warning about legacy Program Files operations / PATH
                         if root.journal-notice-text != "" : Text {
                             text: root.journal-notice-text;
-                            color: #B45309;
+                            color: AppPalette.warning;
                             font-size: 13px;
                             font-weight: 600;
                             wrap: word-wrap;
@@ -3839,7 +4019,7 @@ export component AppWindow inherits Window {
                         // Result banner
                         if root.journal-result-text != "" : Text {
                             text: root.journal-result-text;
-                            color: root.journal-result-kind == 3 ? #B91C1C : (root.journal-result-kind == 2 ? #B45309 : #15803D);
+                            color: root.journal-result-kind == 3 ? AppPalette.danger : (root.journal-result-kind == 2 ? AppPalette.warning : AppPalette.success);
                             font-size: 13px;
                             font-weight: 600;
                             wrap: word-wrap;
@@ -3848,10 +4028,10 @@ export component AppWindow inherits Window {
                         // Empty state
                         if root.journal-rows.length == 0 : Rectangle {
                             vertical-stretch: 1;
-                            background: #FFFFFF;
+                            background: AppPalette.surface;
                             border-radius: 6px;
                             border-width: 1px;
-                            border-color: #D8DCE3;
+                            border-color: AppPalette.border;
 
                             Text {
                                 width: parent.width - 80px;
@@ -3859,7 +4039,7 @@ export component AppWindow inherits Window {
                                 x: 40px;
                                 y: 0;
                                 text: root.t-journal-empty;
-                                color: #5D6675;
+                                color: AppPalette.muted;
                                 font-size: 14px;
                                 wrap: word-wrap;
                                 horizontal-alignment: center;
@@ -3876,10 +4056,10 @@ export component AppWindow inherits Window {
                             Rectangle {
                                 width: 380px;
                                 vertical-stretch: 1;
-                                background: #FFFFFF;
+                                background: AppPalette.surface;
                                 border-radius: 6px;
                                 border-width: 1px;
-                                border-color: #D8DCE3;
+                                border-color: AppPalette.border;
 
                                 ScrollView {
                                     width: 100%;
@@ -3892,7 +4072,7 @@ export component AppWindow inherits Window {
 
                                         for row[idx] in root.journal-rows : Rectangle {
                                             height: 64px;
-                                            background: root.journal-selected-index == idx ? #EFF6FF : (Math.mod(idx, 2) == 0 ? #FFFFFF : #FAFBFC);
+                                            background: root.journal-selected-index == idx ? AppPalette.accent-soft : (Math.mod(idx, 2) == 0 ? AppPalette.surface : AppPalette.row-alt);
 
                                             VerticalLayout {
                                                 width: parent.width;
@@ -3910,7 +4090,7 @@ export component AppWindow inherits Window {
 
                                                     Text {
                                                         text: row.when;
-                                                        color: #1B1F27;
+                                                        color: AppPalette.text;
                                                         font-size: 12px;
                                                         font-weight: 600;
                                                         horizontal-stretch: 1;
@@ -3918,7 +4098,7 @@ export component AppWindow inherits Window {
 
                                                     Text {
                                                         text: row.status;
-                                                        color: row.tone == 1 ? #15803D : (row.tone == 2 ? #B45309 : (row.tone == 3 ? #B91C1C : #5D6675));
+                                                        color: row.tone == 1 ? AppPalette.success : (row.tone == 2 ? AppPalette.warning : (row.tone == 3 ? AppPalette.danger : AppPalette.muted));
                                                         font-size: 11px;
                                                         font-weight: 600;
                                                     }
@@ -3926,14 +4106,14 @@ export component AppWindow inherits Window {
 
                                                 Text {
                                                     text: row.folder;
-                                                    color: #1B1F27;
+                                                    color: AppPalette.text;
                                                     font-size: 12px;
                                                     overflow: elide;
                                                 }
 
                                                 Text {
                                                     text: row.counts;
-                                                    color: #5D6675;
+                                                    color: AppPalette.muted;
                                                     font-size: 11px;
                                                     overflow: elide;
                                                 }
@@ -3954,14 +4134,14 @@ export component AppWindow inherits Window {
                             Rectangle {
                                 horizontal-stretch: 1;
                                 vertical-stretch: 1;
-                                background: #FFFFFF;
+                                background: AppPalette.surface;
                                 border-radius: 6px;
                                 border-width: 1px;
-                                border-color: #D8DCE3;
+                                border-color: AppPalette.border;
 
                                 if !root.journal-has-detail : Text {
                                     text: root.t-journal-select;
-                                    color: #5D6675;
+                                    color: AppPalette.muted;
                                     font-size: 14px;
                                     wrap: word-wrap;
                                     horizontal-alignment: center;
@@ -3978,28 +4158,28 @@ export component AppWindow inherits Window {
 
                                     Text {
                                         text: root.journal-detail-title;
-                                        color: #1B1F27;
+                                        color: AppPalette.text;
                                         font-size: 16px;
                                         font-weight: 600;
                                     }
 
                                     Text {
                                         text: root.journal-detail-folder;
-                                        color: #5D6675;
+                                        color: AppPalette.muted;
                                         font-size: 12px;
                                         overflow: elide;
                                     }
 
                                     Text {
                                         text: root.journal-detail-status;
-                                        color: root.journal-detail-tone == 1 ? #15803D : (root.journal-detail-tone == 2 ? #B45309 : (root.journal-detail-tone == 3 ? #B91C1C : #5D6675));
+                                        color: root.journal-detail-tone == 1 ? AppPalette.success : (root.journal-detail-tone == 2 ? AppPalette.warning : (root.journal-detail-tone == 3 ? AppPalette.danger : AppPalette.muted));
                                         font-size: 13px;
                                         font-weight: 600;
                                     }
 
                                     Text {
                                         text: root.journal-detail-counts;
-                                        color: #1B1F27;
+                                        color: AppPalette.text;
                                         font-size: 13px;
                                         wrap: word-wrap;
                                     }
@@ -4019,7 +4199,7 @@ export component AppWindow inherits Window {
 
                                         if root.journal-undo-note != "" : Text {
                                             text: root.journal-undo-note;
-                                            color: #5D6675;
+                                            color: AppPalette.muted;
                                             font-size: 12px;
                                             wrap: word-wrap;
                                             horizontal-stretch: 1;
@@ -4028,14 +4208,14 @@ export component AppWindow inherits Window {
 
                                     Rectangle {
                                         vertical-stretch: 1;
-                                        background: #FFFFFF;
+                                        background: AppPalette.surface;
                                         border-radius: 4px;
                                         border-width: 1px;
-                                        border-color: #E5E7EB;
+                                        border-color: AppPalette.separator;
 
                                         if root.journal-item-rows.length == 0 : Text {
-                                            text: "—";
-                                            color: #9AA3B2;
+                                            text: "вЂ”";
+                                            color: AppPalette.subtle;
                                             font-size: 13px;
                                             horizontal-alignment: center;
                                             vertical-alignment: center;
@@ -4054,7 +4234,7 @@ export component AppWindow inherits Window {
 
                                                 Rectangle {
                                                     height: 28px;
-                                                    background: #EEF1F5;
+                                                    background: AppPalette.header-bg;
 
                                                     HorizontalLayout {
                                                         padding-left: 8px;
@@ -4062,16 +4242,16 @@ export component AppWindow inherits Window {
                                                         spacing: 6px;
                                                         alignment: center;
 
-                                                        Text { text: root.t-journal-col-source; width: 170px; color: #5D6675; font-size: 12px; font-weight: 600; overflow: elide; }
-                                                        Text { text: root.t-journal-col-target; width: 190px; color: #5D6675; font-size: 12px; font-weight: 600; overflow: elide; }
-                                                        Text { text: root.t-journal-col-status; width: 110px; color: #5D6675; font-size: 12px; font-weight: 600; overflow: elide; }
-                                                        Text { text: root.t-journal-col-reason; width: 250px; color: #5D6675; font-size: 12px; font-weight: 600; overflow: elide; }
+                                                        Text { text: root.t-journal-col-source; width: 170px; color: AppPalette.muted; font-size: 12px; font-weight: 600; overflow: elide; }
+                                                        Text { text: root.t-journal-col-target; width: 190px; color: AppPalette.muted; font-size: 12px; font-weight: 600; overflow: elide; }
+                                                        Text { text: root.t-journal-col-status; width: 110px; color: AppPalette.muted; font-size: 12px; font-weight: 600; overflow: elide; }
+                                                        Text { text: root.t-journal-col-reason; width: 250px; color: AppPalette.muted; font-size: 12px; font-weight: 600; overflow: elide; }
                                                     }
                                                 }
 
                                                 for item[idx] in root.journal-item-rows : Rectangle {
                                                     height: 26px;
-                                                    background: item.tone == 3 ? #FEF2F2 : (Math.mod(idx, 2) == 0 ? #FFFFFF : #FAFBFC);
+                                                    background: item.tone == 3 ? AppPalette.danger-soft : (Math.mod(idx, 2) == 0 ? AppPalette.surface : AppPalette.row-alt);
 
                                                     HorizontalLayout {
                                                         padding-left: 8px;
@@ -4079,19 +4259,19 @@ export component AppWindow inherits Window {
                                                         spacing: 6px;
                                                         alignment: center;
 
-                                                        Text { text: item.source; width: 170px; color: #1B1F27; font-size: 12px; overflow: elide; }
-                                                        Text { text: item.target; width: 190px; color: #5D6675; font-size: 12px; overflow: elide; }
+                                                        Text { text: item.source; width: 170px; color: AppPalette.text; font-size: 12px; overflow: elide; }
+                                                        Text { text: item.target; width: 190px; color: AppPalette.muted; font-size: 12px; overflow: elide; }
                                                         Text {
                                                             text: item.status;
                                                             width: 110px;
-                                                            color: item.tone == 3 ? #B91C1C : (item.tone == 1 ? #15803D : (item.tone == 2 ? #B45309 : #5D6675));
+                                                            color: item.tone == 3 ? AppPalette.danger : (item.tone == 1 ? AppPalette.success : (item.tone == 2 ? AppPalette.warning : AppPalette.muted));
                                                             font-size: 12px;
                                                             overflow: elide;
                                                         }
                                                         Text {
                                                             text: item.reason;
                                                             width: 250px;
-                                                            color: item.tone == 3 ? #B91C1C : #5D6675;
+                                                            color: item.tone == 3 ? AppPalette.danger : AppPalette.muted;
                                                             font-size: 12px;
                                                             overflow: elide;
                                                         }
@@ -4103,7 +4283,7 @@ export component AppWindow inherits Window {
 
                                     if root.journal-items-note != "" : Text {
                                         text: root.journal-items-note;
-                                        color: #9AA3B2;
+                                        color: AppPalette.subtle;
                                         font-size: 12px;
                                     }
                                 }
@@ -4115,13 +4295,13 @@ export component AppWindow inherits Window {
 
             Rectangle {
                 height: 1px;
-                background: #D8DCE3;
+                background: AppPalette.border;
             }
 
             // ============================ Status bar ============================
             Rectangle {
                 height: 30px;
-                background: #FFFFFF;
+                background: AppPalette.surface;
 
                 HorizontalLayout {
                     padding-left: 16px;
@@ -4130,7 +4310,7 @@ export component AppWindow inherits Window {
 
                     Text {
                         text: root.t-status;
-                        color: #5D6675;
+                        color: AppPalette.muted;
                         font-size: 12px;
                         horizontal-stretch: 1;
                         vertical-alignment: center;
@@ -4138,7 +4318,7 @@ export component AppWindow inherits Window {
 
                     Text {
                         text: root.t-version;
-                        color: #5D6675;
+                        color: AppPalette.muted;
                         font-size: 12px;
                         vertical-alignment: center;
                     }
@@ -4152,7 +4332,7 @@ export component AppWindow inherits Window {
             y: 0;
             width: 100%;
             height: 100%;
-            background: #66000000;
+            background: AppPalette.overlay;
 
             TouchArea {
                 clicked => {
@@ -4164,10 +4344,10 @@ export component AppWindow inherits Window {
                 height: 250px;
                 x: (parent.width - self.width) / 2;
                 y: (parent.height - self.height) / 2;
-                background: #FFFFFF;
+                background: AppPalette.surface;
                 border-radius: 8px;
                 border-width: 1px;
-                border-color: #D8DCE3;
+                border-color: AppPalette.border;
 
                 VerticalLayout {
                     padding: 20px;
@@ -4175,7 +4355,7 @@ export component AppWindow inherits Window {
 
                     Text {
                         text: root.confirm-title;
-                        color: #1B1F27;
+                        color: AppPalette.text;
                         font-size: 17px;
                         font-weight: 600;
                         wrap: word-wrap;
@@ -4183,7 +4363,7 @@ export component AppWindow inherits Window {
 
                     Text {
                         text: root.confirm-message;
-                        color: #1B1F27;
+                        color: AppPalette.text;
                         font-size: 13px;
                         wrap: word-wrap;
                     }
@@ -4217,6 +4397,7 @@ export component AppWindow inherits Window {
                     }
                 }
             }
+        }
         }
     }
 }

@@ -270,6 +270,16 @@ pub fn apply_language(app: &AppWindow, language: Language) {
     app.set_t_settings_interface(s.get("settings_interface").into());
     app.set_t_settings_language(s.get("settings_language").into());
     app.set_ui_language_items(model(&s, &["settings_language_ru", "settings_language_en"]));
+    app.set_t_settings_theme(s.get("settings_theme").into());
+    app.set_theme_items(model(
+        &s,
+        &[
+            "settings_theme_system",
+            "settings_theme_light",
+            "settings_theme_dark",
+        ],
+    ));
+    app.set_t_settings_shortcuts(s.get("settings_shortcuts").into());
     app.set_t_settings_data(s.get("settings_data").into());
     app.set_t_settings_data_dir(s.get("settings_data_dir").into());
     app.set_t_settings_data_hint(s.get("settings_data_hint").into());

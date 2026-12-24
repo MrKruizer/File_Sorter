@@ -16,6 +16,8 @@ mod safety_view;
 mod search_view;
 mod settings_form;
 mod shell;
+#[cfg(test)]
+mod ui_snapshots;
 
 use controller::Controller;
 use std::ffi::{OsStr, OsString};

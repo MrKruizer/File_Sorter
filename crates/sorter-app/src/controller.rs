@@ -14,7 +14,7 @@ use sorter_core::classify::FileType;
 use sorter_core::config::{
     all_filter_group_ids, load_config, normalize_group_list, save_config, AppConfig,
     AutosortTrigger, ConfigNotice, ConflictPolicy, DateSource, FolderLanguage, FolderSettings,
-    UiLanguage,
+    Theme, UiLanguage,
 };
 use sorter_core::error::CoreError;
 use sorter_core::execute::{execute_plan, ExecProgress};
@@ -62,10 +62,13 @@ use crate::settings_form::{
 };
 use crate::shell::{open_path, reveal_in_folder};
 use crate::{
-    AppWindow, FilterGroupChip, JournalItemRow, JournalRow, OverviewChip, OverviewDayRow,
-    OverviewTreeRow, PlanRow, SearchRow,
+    AppPalette, AppWindow, FilterGroupChip, JournalItemRow, JournalRow, OverviewChip,
+    OverviewDayRow, OverviewTreeRow, PlanRow, SearchRow,
 };
 
+const MIN_WINDOW_WIDTH: u32 = 960;
+const MIN_WINDOW_HEIGHT: u32 = 600;
+const MAX_WINDOW_SIZE: u32 = 10_000;
 const MAX_PLAN_ROWS: usize = 300;
 const MAX_JOURNAL_ROWS: usize = 500;
 const OVERVIEW_PAGE: usize = 300;
@@ -498,6 +501,24 @@ impl Controller {
         {
             let state = self.state.borrow();
             apply_language(app, state.language);
+            apply_theme(app, state.config.ui.theme);
+            let width = state
+                .config
+                .ui
+                .window
+                .width
+                .clamp(MIN_WINDOW_WIDTH, MAX_WINDOW_SIZE);
+            let height = state
+                .config
+                .ui
+                .window
+                .height
+                .clamp(MIN_WINDOW_HEIGHT, MAX_WINDOW_SIZE);
+            app.window()
+                .set_size(slint::LogicalSize::new(width as f32, height as f32));
+            if state.config.ui.window.maximized {
+                app.window().set_maximized(true);
+            }
             sync_settings_text(app, &state);
         }
         self.refresh(app);
@@ -1075,6 +1096,30 @@ impl Controller {
 
         let weak = app.as_weak();
         let ctrl = Rc::clone(self);
+        app.on_theme_selected(move |index| {
+            if let Some(app) = weak.upgrade() {
+                ctrl.theme_selected(&app, index);
+            }
+        });
+
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        app.on_shortcut_refresh(move || {
+            if let Some(app) = weak.upgrade() {
+                ctrl.shortcut_refresh(&app);
+            }
+        });
+
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
+        app.on_shortcut_undo(move || {
+            if let Some(app) = weak.upgrade() {
+                ctrl.shortcut_undo(&app);
+            }
+        });
+
+        let weak = app.as_weak();
+        let ctrl = Rc::clone(self);
         app.on_log_level_selected(move |index| {
             if let Some(app) = weak.upgrade() {
                 ctrl.log_level_selected(&app, index);
@@ -1131,10 +1176,43 @@ impl Controller {
             }
         });
 
-        // Flush a debounced settings edit before the window closes.
+        // Persist the debounced settings edit and the current window geometry
+        // (min-size clamped) before the window closes.
         let state = Rc::clone(&self.state);
+        let app_weak = app.as_weak();
         app.window().on_close_requested(move || {
-            flush_settings_save(&mut state.borrow_mut());
+            let size = app_weak.upgrade().map(|app| {
+                let scale = app.window().scale_factor().max(0.1);
+                let physical = app.window().size();
+                let maximized = app.window().is_maximized();
+                (
+                    (physical.width as f32 / scale).round() as u32,
+                    (physical.height as f32 / scale).round() as u32,
+                    maximized,
+                )
+            });
+            let mut state = state.borrow_mut();
+            flush_settings_save(&mut state);
+            let mut changed = false;
+            if let Some((width, height, maximized)) = size {
+                let window = &mut state.config.ui.window;
+                if window.maximized != maximized {
+                    window.maximized = maximized;
+                    changed = true;
+                }
+                if !maximized {
+                    let width = width.clamp(MIN_WINDOW_WIDTH, MAX_WINDOW_SIZE);
+                    let height = height.clamp(MIN_WINDOW_HEIGHT, MAX_WINDOW_SIZE);
+                    if window.width != width || window.height != height {
+                        window.width = width;
+                        window.height = height;
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                persist(&mut state);
+            }
             slint::CloseRequestResponse::HideWindow
         });
     }
@@ -1202,6 +1280,84 @@ impl Controller {
         }
         apply_language(app, next);
         self.refresh(app);
+    }
+
+    fn theme_selected(&self, app: &AppWindow, index: i32) {
+        let theme = theme_from_index(index);
+        {
+            let mut state = self.state.borrow_mut();
+            if state.config.ui.theme != theme {
+                state.config.ui.theme = theme;
+                log_event(
+                    &state,
+                    LogLevel::Info,
+                    &format!("theme changed to {}", theme_name(theme)),
+                );
+                persist(&mut state);
+            }
+        }
+        apply_theme(app, theme);
+        self.refresh(app);
+    }
+
+    fn shortcut_refresh(&self, app: &AppWindow) {
+        match app.get_active_tab() {
+            0 => {
+                if app.get_can_analyze() {
+                    self.analyze(app);
+                }
+            }
+            1 => {
+                if app.get_overview_can_refresh() {
+                    self.overview_refresh(app);
+                }
+            }
+            2 => {
+                if app.get_search_mode_duplicates() {
+                    if app.get_duplicates_can_scan() {
+                        self.duplicates_scan(app);
+                    }
+                } else if app.get_search_can_index() {
+                    self.search_index(app);
+                }
+            }
+            4 => self.journal_refresh(app),
+            _ => {}
+        }
+    }
+
+    fn shortcut_undo(&self, app: &AppWindow) {
+        {
+            let mut state = self.state.borrow_mut();
+            if state.job.is_some() {
+                return;
+            }
+            flush_settings_save(&mut state);
+            reload_journal(&mut state);
+            let undoable = state
+                .operations
+                .iter()
+                .find(|op| {
+                    undo_block_reason(op).is_none()
+                        && op.items.iter().any(|item| {
+                            item.state == ItemState::Moved
+                                || (item.state == ItemState::Undone
+                                    && item
+                                        .attachments
+                                        .iter()
+                                        .any(|attachment| attachment.state == ItemState::Moved))
+                        })
+                })
+                .map(|op| op.id.clone());
+            let Some(id) = undoable else {
+                return;
+            };
+            state.journal_selected_id = Some(id);
+            state.journal_result = None;
+        }
+        // Reuses the journal confirmation flow (writes the same audit log and
+        // never undoes without an explicit confirmation).
+        self.journal_undo_requested(app);
     }
 
     fn log_level_selected(&self, app: &AppWindow, index: i32) {
@@ -4315,6 +4471,44 @@ fn saved_folders(config: &AppConfig) -> Vec<PathBuf> {
         .collect()
 }
 
+fn theme_index(theme: Theme) -> i32 {
+    match theme {
+        Theme::System => 0,
+        Theme::Light => 1,
+        Theme::Dark => 2,
+    }
+}
+
+fn theme_from_index(index: i32) -> Theme {
+    match index {
+        1 => Theme::Light,
+        2 => Theme::Dark,
+        _ => Theme::System,
+    }
+}
+
+fn theme_name(theme: Theme) -> &'static str {
+    match theme {
+        Theme::System => "system",
+        Theme::Light => "light",
+        Theme::Dark => "dark",
+    }
+}
+
+fn resolve_dark(theme: Theme, system_dark: bool) -> bool {
+    match theme {
+        Theme::System => system_dark,
+        Theme::Light => false,
+        Theme::Dark => true,
+    }
+}
+
+fn apply_theme(app: &AppWindow, theme: Theme) {
+    let system_dark = app.global::<AppPalette>().get_system_dark();
+    app.global::<AppPalette>()
+        .set_dark(resolve_dark(theme, system_dark));
+}
+
 fn policy_from_index(index: i32) -> ConflictPolicy {
     match index {
         1 => ConflictPolicy::Rename,
@@ -5950,6 +6144,7 @@ fn refresh_all(app: &AppWindow, state: &AppState) {
         Language::Ru => 0,
         Language::En => 1,
     });
+    app.set_settings_theme_index(theme_index(state.config.ui.theme));
     app.set_settings_data_dir_text(SharedString::from(
         state.paths.root.to_string_lossy().into_owned(),
     ));
@@ -6315,5 +6510,26 @@ mod search_tests {
         let failed = CoreError::Search("database is locked".to_owned());
         assert!(format_search_core_error(&en, &failed).contains("Search error"));
         assert!(format_search_core_error(&en, &failed).contains("database is locked"));
+    }
+}
+
+#[cfg(test)]
+mod theme_tests {
+    use super::*;
+
+    #[test]
+    fn theme_index_round_trips_all_choices() {
+        for theme in [Theme::System, Theme::Light, Theme::Dark] {
+            assert_eq!(theme_from_index(theme_index(theme)), theme);
+        }
+        assert_eq!(theme_from_index(-1), Theme::System);
+    }
+
+    #[test]
+    fn resolve_dark_honours_explicit_theme_and_system_scheme() {
+        assert!(!resolve_dark(Theme::Light, true));
+        assert!(resolve_dark(Theme::Dark, false));
+        assert!(resolve_dark(Theme::System, true));
+        assert!(!resolve_dark(Theme::System, false));
     }
 }

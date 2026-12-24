@@ -58,13 +58,13 @@ Downloads/
 - **Локальное логирование**: `logs/sorter.log` с уровнями `error`/`warn`/`info`/`debug` (выбор в «Настройках» → «Общие», по умолчанию `info`) и ротацией при 1 МиБ в `sorter.log.1`; содержимое файлов, OCR-текст и поисковые запросы не записываются, ошибки логирования не влияют на работу.
 - **Установщик и portable-сборка**: `scripts/package-windows.ps1` собирает `dist/Sorter-<версия>-windows-x64-portable.zip` (в архиве `sorter.exe` с иконкой и версией, маркер `sorter.portable`, лицензия и `THIRD_PARTY_NOTICES.md`) и `dist/Sorter-<версия>-windows-x64-setup.exe` (Inno Setup 6.7.4: установка для текущего пользователя без администратора, русский/английский мастер, ярлыки, деинсталлятор не удаляет `%APPDATA%\Sorter`). Для Linux `scripts/package-linux.sh` собирает tar.gz и `.deb` (проверено в T-031 на Debian 12; `.deb` зависит от `libxcursor1`, `Recommends` — системный Tesseract), для Windows 7 — отдельный legacy-скрипт `scripts/build-win7.ps1` (Rust 1.77.2 + Slint 1.9.2). Артефакты не подписаны Authenticode; подробности и статус проверки — в [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) и [docs/STATUS.md](docs/STATUS.md).
 - **Только перемещение — файлы никогда не удаляются.** Перезапись сохраняет старый файл в `backups/<id операции>/`.
-- **Интерфейс на русском и английском**, тёмная системная тема не ломает светлый интерфейс (собственные контролы).
+- **Интерфейс на русском и английском**, тема «Системная»/«Светлая»/«Тёмная» (выбор в «Настройках» → «Общие», сохраняется в конфиге), минимальный размер окна 960×600 и запоминание размера/максимизации.
+- **Горячие клавиши**: `Ctrl+1…5` — вкладки, `Ctrl+F` — поиск с фокусом в поле запроса, `F5` — обновить активную вкладку, `Ctrl+Z` — откат последней операции с подтверждением, `Ctrl+O` — добавить папку, `Esc` — закрыть диалог/список; работают и на русской раскладке.
 
 ### В разработке
 
 - [ ] Нативная сборка и GUI-проверка Linux на реальном рабочем столе (T-031 проверила Debian 12 в QEMU: тесты, clippy, headless, Xvfb/software renderer, tar.gz/.deb; Docker на этом ПК недоступен), отдельная сборка для Windows 7 (legacy-скрипт готов; проверка на реальной Win7/VM требуется).
 - [ ] **Долги по REQUIREMENTS:** пакетная сортировка по нескольким сохранённым папкам и оставшиеся укрепления отката/журнала (T-026, T-028, T-029).
-- [ ] Горячие клавиши, тёмная тема, ограничение минимального размера окна.
 
 ## Разрешение конфликтов
 
@@ -165,6 +165,7 @@ bash scripts/package-linux.sh
 - [Требования](docs/REQUIREMENTS.md) — согласованное описание продукта.
 - [Дизайн и ADR](docs/design/000-index.md) — архитектура, хранилище, безопасность и откат, поиск/индекс, типы файлов, UI.
 - [Текущий статус](docs/STATUS.md) и [план развития](docs/ROADMAP.md).
+- [Отчёт о непроверенном](docs/UNVERIFIED.md) — Win7, Linux, OCR, установщик и др.
 - [Карта кода](docs/CODE_MAP.md).
 - [Разработка](docs/DEVELOPMENT.md) — сборка, тесты, структура, совместимость.
 - [Сторонние компоненты](docs/THIRD_PARTY.md).
@@ -173,11 +174,15 @@ bash scripts/package-linux.sh
 
 Issues и pull requests приветствуются. Перед PR прочитайте [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md), затем выполните:
 
-```bash
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\check.ps1
+# или вручную:
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
+
+На Linux/macOS-совместимой оболочке: `bash scripts/check.sh`; флаг `-Bench`/`--bench` дополнительно запускает бенчмарки 10 000 файлов. UI-снимки и эталоны — `docs/assets/snapshots/` (см. `docs/DEVELOPMENT.md`).
 
 ## Лицензия
 

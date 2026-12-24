@@ -44,3 +44,8 @@ slint-build = "1.19.1"
 
 [dev-dependencies]
 tempfile = "3"
+# Official Slint headless testing backend (same exact version as `slint`);
+# used only by UI snapshot tests, already present in Cargo.lock.
+i-slint-backend-testing = { version = "=1.19.1", features = ["renderer-software"] }
+# PNG encoder for UI snapshots (already present in Cargo.lock via Slint).
+png = "0.18.1"
