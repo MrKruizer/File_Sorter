@@ -93,7 +93,8 @@ pub fn atomic_write(path: &Path, bytes: &[u8], make_backup: bool) -> io::Result<
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MoveOutcome {
     pub size: u64,
-    /// SHA-256 of the moved file when it had to be copied across volumes.
+    /// SHA-256 of the moved file. Computed before the move for both
+    /// same-volume renames and cross-volume copies (0 for directories).
     pub sha256: Option<String>,
 }
 
@@ -266,15 +267,25 @@ pub fn move_single(
     fs::create_dir_all(parent)?;
 
     if same_device(source, parent)? {
+        if source_meta.is_dir() {
+            fs::rename(source, target)?;
+            return Ok(MoveOutcome {
+                size: 0,
+                sha256: None,
+            });
+        }
+        // Hash before the atomic rename: cancellation or a read error must
+        // leave the source untouched, and the journal gets a verifiable hash
+        // for same-volume moves as well.
+        let hash = sha256_file(source, cancel)?;
         fs::rename(source, target)?;
-        let size = if source_meta.is_dir() {
-            0
-        } else {
-            fs::symlink_metadata(target)
-                .map(|meta| meta.len())
-                .unwrap_or(0)
-        };
-        return Ok(MoveOutcome { size, sha256: None });
+        let size = fs::symlink_metadata(target)
+            .map(|meta| meta.len())
+            .unwrap_or(source_meta.len());
+        return Ok(MoveOutcome {
+            size,
+            sha256: Some(hash),
+        });
     }
 
     if source_meta.is_dir() {
@@ -431,12 +442,26 @@ mod tests {
         let target = dir.path().join("nested").join("b.txt");
         let outcome = move_single(&source, &target, &cancel).expect("move file");
         assert_eq!(outcome.size, 7);
-        assert!(outcome.sha256.is_none());
+        assert_eq!(
+            outcome.sha256.as_deref(),
+            Some(sha256_file(&target, &cancel).expect("hash").as_str()),
+            "same-volume moves must store SHA-256"
+        );
         assert!(!source.exists());
         assert_eq!(fs::read(&target).expect("read target"), b"content");
 
         let conflict = move_single(&target, &target, &cancel);
         assert!(matches!(conflict, Err(CoreError::Conflict(_))));
+
+        // Cancellation while hashing a same-volume file must leave it in place.
+        let cancelled_source = dir.path().join("cancelled.txt");
+        fs::write(&cancelled_source, b"keep").expect("write");
+        let cancelled_target = dir.path().join("nested").join("cancelled.txt");
+        let cancelled = AtomicBool::new(true);
+        let outcome = move_single(&cancelled_source, &cancelled_target, &cancelled);
+        assert!(matches!(outcome, Err(CoreError::Cancelled)));
+        assert!(cancelled_source.exists());
+        assert!(!cancelled_target.exists());
 
         let source_dir = dir.path().join("folder");
         fs::create_dir_all(source_dir.join("inner")).expect("mkdir");

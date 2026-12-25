@@ -1,7 +1,8 @@
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::config::ConflictPolicy;
 use crate::error::CoreError;
 use crate::execute::ExecProgress;
 use crate::fsutil::{file_mtime_ns, move_single, sha256_file};
@@ -10,6 +11,7 @@ use crate::journal::{
 };
 use crate::path_guard::is_program_files;
 use crate::paths::DataPaths;
+use crate::plan::available_renamed_path;
 use crate::scan::EntryKind;
 
 enum UndoCheck {
@@ -17,37 +19,44 @@ enum UndoCheck {
     Skip(&'static str),
 }
 
+struct UndoIntegrity<'a> {
+    is_dir: bool,
+    size: u64,
+    mtime_ns: Option<u64>,
+    sha256: Option<&'a str>,
+}
+
 fn path_exists(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok()
 }
 
+/// Verifies the moved target and returns the destination for the restore.
+///
+/// When `allow_rename` is true and the original source is occupied, a free
+/// `source (n).ext` path is chosen instead of skipping (`source_exists`).
+/// The existing source is never overwritten.
 fn check_undo_target(
     target: &Path,
     source: &Path,
-    is_dir: bool,
-    size: u64,
-    mtime_ns: Option<u64>,
-    sha256: Option<&str>,
+    integrity: UndoIntegrity<'_>,
     cancel: &AtomicBool,
-) -> Result<(), UndoCheck> {
+    allow_rename: bool,
+) -> Result<PathBuf, UndoCheck> {
     let Ok(meta) = fs::symlink_metadata(target) else {
         return Err(UndoCheck::Skip("target_missing"));
     };
-    if path_exists(source) {
-        return Err(UndoCheck::Skip("source_exists"));
-    }
-    if meta.is_dir() != is_dir {
+    if meta.is_dir() != integrity.is_dir {
         return Err(UndoCheck::Skip("type_changed"));
     }
-    if !is_dir && meta.len() != size {
+    if !integrity.is_dir && meta.len() != integrity.size {
         return Err(UndoCheck::Skip("modified_after_move"));
     }
-    if let Some(expected) = mtime_ns {
+    if let Some(expected) = integrity.mtime_ns {
         if file_mtime_ns(&meta) != Some(expected) {
             return Err(UndoCheck::Skip("modified_after_move"));
         }
     }
-    if let Some(expected) = sha256 {
+    if let Some(expected) = integrity.sha256 {
         match sha256_file(target, cancel) {
             Ok(hash) if hash == expected => {}
             Ok(_) => return Err(UndoCheck::Skip("modified_after_move")),
@@ -55,7 +64,14 @@ fn check_undo_target(
             Err(_) => return Err(UndoCheck::Skip("unreadable")),
         }
     }
-    Ok(())
+    if !path_exists(source) {
+        return Ok(source.to_path_buf());
+    }
+    if allow_rename {
+        available_renamed_path(source, integrity.is_dir).ok_or(UndoCheck::Skip("rename_exhausted"))
+    } else {
+        Err(UndoCheck::Skip("source_exists"))
+    }
 }
 
 fn undo_template(item: &JournalItem) -> JournalItem {
@@ -166,9 +182,11 @@ fn save_both(
 /// Safely undoes a completed/partial/cancelled/interrupted sort operation.
 ///
 /// Items are processed in reverse order. Every item is verified before moving:
-/// the target must exist, the source must be free, and size/mtime/SHA-256 must
-/// still match the journal. Modified or conflicting items are skipped with a
-/// reason; a partial undo is recorded.
+/// the target must exist and size/mtime/SHA-256 must still match the journal.
+/// If the original source is occupied, `ConflictPolicy::Rename` restores to a
+/// free `source (n).ext` path; other policies skip with `source_exists`.
+/// The existing source is never overwritten. Modified or conflicting items
+/// are skipped with a reason; a partial undo is recorded.
 pub fn undo_operation(
     op_id: &str,
     paths: &DataPaths,
@@ -205,6 +223,7 @@ pub fn undo_operation(
     let mut processed = 0usize;
     let mut cancelled = false;
     let mut undone_any = false;
+    let allow_rename = original.policy == ConflictPolicy::Rename;
 
     for idx in indices {
         if cancelled {
@@ -233,16 +252,19 @@ pub fn undo_operation(
         if original.items[idx].state == ItemState::Moved {
             undo_op.items[idx].state = ItemState::Moving;
             journal.save_operation(&undo_op)?;
-            match check_undo_target(
+            let destination = match check_undo_target(
                 &target,
                 &source,
-                is_dir,
-                original.items[idx].size,
-                original.items[idx].mtime_ns,
-                original.items[idx].sha256.as_deref(),
+                UndoIntegrity {
+                    is_dir,
+                    size: original.items[idx].size,
+                    mtime_ns: original.items[idx].mtime_ns,
+                    sha256: original.items[idx].sha256.as_deref(),
+                },
                 cancel,
+                allow_rename,
             ) {
-                Ok(()) => {}
+                Ok(destination) => destination,
                 Err(UndoCheck::Cancelled) => {
                     undo_op.items[idx].state = ItemState::Cancelled;
                     cancelled = true;
@@ -257,9 +279,10 @@ pub fn undo_operation(
                     processed += 1;
                     continue;
                 }
-            }
-            match move_single(&target, &source, cancel) {
+            };
+            match move_single(&target, &destination, cancel) {
                 Ok(_) => {
+                    undo_op.items[idx].source = destination.clone();
                     let backup = original.items[idx].backup.clone();
                     let mut backup_error: Option<String> = None;
                     if let Some(backup) = backup {
@@ -321,18 +344,21 @@ pub fn undo_operation(
             let att_target = original.items[idx].attachments[attachment_idx]
                 .target
                 .clone();
-            match check_undo_target(
+            let att_destination = match check_undo_target(
                 &att_target,
                 &att_source,
-                false,
-                original.items[idx].attachments[attachment_idx].size,
-                original.items[idx].attachments[attachment_idx].mtime_ns,
-                original.items[idx].attachments[attachment_idx]
-                    .sha256
-                    .as_deref(),
+                UndoIntegrity {
+                    is_dir: false,
+                    size: original.items[idx].attachments[attachment_idx].size,
+                    mtime_ns: original.items[idx].attachments[attachment_idx].mtime_ns,
+                    sha256: original.items[idx].attachments[attachment_idx]
+                        .sha256
+                        .as_deref(),
+                },
                 cancel,
+                allow_rename,
             ) {
-                Ok(()) => {}
+                Ok(destination) => destination,
                 Err(UndoCheck::Cancelled) => {
                     undo_op.items[idx].attachments[attachment_idx].state = ItemState::Cancelled;
                     cancelled = true;
@@ -346,9 +372,10 @@ pub fn undo_operation(
                     journal.save_operation(&undo_op)?;
                     continue;
                 }
-            }
-            match move_single(&att_target, &att_source, cancel) {
+            };
+            match move_single(&att_target, &att_destination, cancel) {
                 Ok(_) => {
+                    undo_op.items[idx].attachments[attachment_idx].source = att_destination.clone();
                     let backup = original.items[idx].attachments[attachment_idx]
                         .backup
                         .clone();
@@ -659,6 +686,69 @@ mod tests {
         assert!(day_dir(&fx.parent, "Текстовые документы")
             .join("a.txt")
             .exists());
+    }
+
+    #[test]
+    fn undo_renames_restored_file_when_source_is_occupied_and_policy_is_rename() {
+        let fx = setup();
+        let source = fx.parent.join("a.txt");
+        write_file(&source, b"hello");
+        set_mtime(&source, 1_600_000_000);
+        let mut settings = FolderSettings::new(&fx.parent);
+        settings.conflict_policy = ConflictPolicy::Rename;
+        let op = run_sort(&fx, &settings);
+        write_file(&source, b"new file at source");
+
+        let undo =
+            undo_operation(&op.id, &fx.paths, &AtomicBool::new(false), &mut |_| {}).expect("undo");
+        assert_eq!(undo.status, OperationStatus::Completed);
+        let renamed = fx.parent.join("a (1).txt");
+        assert_eq!(fs::read(&renamed).expect("renamed restore"), b"hello");
+        assert_eq!(
+            fs::read(&source).expect("occupied source"),
+            b"new file at source"
+        );
+        assert!(!day_dir(&fx.parent, "Текстовые документы")
+            .join("a.txt")
+            .exists());
+        assert_eq!(undo.items[0].state, ItemState::Moved);
+        assert_eq!(
+            undo.items[0].source, renamed,
+            "undo journal records the actual restored path"
+        );
+        let original = Journal::new(&fx.paths)
+            .load_operation(&op.id)
+            .expect("original");
+        assert_eq!(original.status, OperationStatus::Undone);
+        assert_eq!(original.items[0].state, ItemState::Undone);
+        assert_eq!(original.items[0].source, source);
+    }
+
+    #[test]
+    fn undo_verifies_sha256_for_same_volume_moves() {
+        let fx = setup();
+        let source = fx.parent.join("a.txt");
+        write_file(&source, b"hello");
+        set_mtime(&source, 1_600_000_000);
+        let settings = FolderSettings::new(&fx.parent);
+        let op = run_sort(&fx, &settings);
+        assert!(
+            op.items[0].sha256.is_some(),
+            "same-volume move must store SHA-256 in the journal"
+        );
+        let target = day_dir(&fx.parent, "Текстовые документы").join("a.txt");
+        let mtime =
+            filetime::FileTime::from_last_modification_time(&fs::metadata(&target).expect("meta"));
+        fs::write(&target, b"HELLO").expect("replace with same size");
+        filetime::set_file_mtime(&target, mtime).expect("restore mtime");
+
+        let undo =
+            undo_operation(&op.id, &fx.paths, &AtomicBool::new(false), &mut |_| {}).expect("undo");
+        assert_eq!(undo.status, OperationStatus::Failed);
+        assert_eq!(undo.items[0].state, ItemState::Failed);
+        assert_eq!(undo.items[0].error.as_deref(), Some("modified_after_move"));
+        assert_eq!(fs::read(&target).expect("target"), b"HELLO");
+        assert!(!source.exists());
     }
 
     #[test]

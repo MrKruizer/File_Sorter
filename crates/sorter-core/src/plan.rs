@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use chrono::{Datelike, Local, NaiveDate, SecondsFormat};
 use uuid::Uuid;
@@ -10,7 +11,7 @@ use crate::config::{ConflictPolicy, DateSource, FolderLanguage, FolderSettings};
 use crate::error::CoreError;
 use crate::path_guard::{current_path_entries, path_protected_children, same_path, PathGuard};
 use crate::paths::path_key;
-use crate::scan::{scan_parent, EntryKind, ScanResult, SkippedEntry};
+use crate::scan::{scan_parent_with_progress, EntryKind, ScanProgress, ScanResult, SkippedEntry};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Resolution {
@@ -310,6 +311,14 @@ fn find_available(original: &Path, is_dir: bool, reserved: &HashSet<String>) -> 
     None
 }
 
+/// Returns the first free `name (n).ext` / `name (n)` path next to `original`.
+///
+/// Used by undo when the original source is occupied and the operation policy
+/// allows renaming instead of overwriting.
+pub(crate) fn available_renamed_path(original: &Path, is_dir: bool) -> Option<PathBuf> {
+    find_available(original, is_dir, &HashSet::new())
+}
+
 fn resolve_one(item: &mut PlanItem, choice: ConflictChoice, reserved: &mut HashSet<String>) {
     match choice {
         ConflictChoice::Skip => {
@@ -441,17 +450,58 @@ pub fn build_plan(
     settings: &FolderSettings,
     guard: &PathGuard,
 ) -> Result<SortPlan, CoreError> {
-    let path_entries = current_path_entries();
-    build_plan_with_path_entries(parent, settings, guard, &path_entries)
+    let cancel = AtomicBool::new(false);
+    build_plan_with_progress(parent, settings, guard, &cancel, &mut |_| {})
 }
 
+/// Builds a sort plan with cancellation checks and scan progress.
+///
+/// Cancellation returns [`CoreError::Cancelled`] without creating a plan or
+/// modifying the file system.
+pub fn build_plan_with_progress(
+    parent: &Path,
+    settings: &FolderSettings,
+    guard: &PathGuard,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(ScanProgress),
+) -> Result<SortPlan, CoreError> {
+    let path_entries = current_path_entries();
+    build_plan_with_path_entries_progress(parent, settings, guard, &path_entries, cancel, progress)
+}
+
+#[cfg(test)]
 pub(crate) fn build_plan_with_path_entries(
     parent: &Path,
     settings: &FolderSettings,
     guard: &PathGuard,
     path_entries: &[PathBuf],
 ) -> Result<SortPlan, CoreError> {
-    let scan = scan_parent(parent, settings, guard)?;
+    let cancel = AtomicBool::new(false);
+    build_plan_with_path_entries_progress(
+        parent,
+        settings,
+        guard,
+        path_entries,
+        &cancel,
+        &mut |_| {},
+    )
+}
+
+pub(crate) fn build_plan_with_path_entries_progress(
+    parent: &Path,
+    settings: &FolderSettings,
+    guard: &PathGuard,
+    path_entries: &[PathBuf],
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(ScanProgress),
+) -> Result<SortPlan, CoreError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(CoreError::Cancelled);
+    }
+    let scan = scan_parent_with_progress(parent, settings, guard, cancel, progress)?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(CoreError::Cancelled);
+    }
     let protected_children = path_protected_children(&scan.parent, path_entries);
     let mut items = plan_items_from_scan(&scan, settings);
     for item in &mut items {
@@ -462,6 +512,9 @@ pub(crate) fn build_plan_with_path_entries(
     let mut reserved = reserved_targets(&items);
 
     for item in &mut items {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(CoreError::Cancelled);
+        }
         if path_key(&item.source) == path_key(&item.target) {
             item.resolution = Resolution::Skip;
             item.final_target = None;
@@ -486,6 +539,9 @@ pub(crate) fn build_plan_with_path_entries(
                 item.final_target = None;
             }
         }
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err(CoreError::Cancelled);
     }
 
     Ok(SortPlan {
@@ -979,5 +1035,36 @@ mod tests {
         assert!(plan
             .resolve_conflict(99, ConflictChoice::Skip, false)
             .is_err());
+    }
+
+    #[test]
+    fn build_plan_with_progress_reports_and_cancels() {
+        let (_base, parent, guard) = setup();
+        for name in ["a.txt", "b.txt"] {
+            write_file(&parent.join(name), b"x");
+        }
+        let settings = FolderSettings::new(&parent);
+        let cancel = AtomicBool::new(false);
+        let mut calls = 0usize;
+        let plan = build_plan_with_progress(&parent, &settings, &guard, &cancel, &mut |event| {
+            calls += 1;
+            assert_eq!(event.total, 2);
+            assert!(event.current.is_some());
+        })
+        .expect("plan");
+        assert_eq!(calls, 2);
+        assert_eq!(plan.items.len(), 2);
+
+        let cancel = AtomicBool::new(false);
+        let mut calls = 0usize;
+        let result = build_plan_with_progress(&parent, &settings, &guard, &cancel, &mut |event| {
+            calls += 1;
+            if event.done == 1 {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        });
+        assert!(matches!(result, Err(CoreError::Cancelled)));
+        assert!(calls >= 1);
+        assert!(parent.join("a.txt").exists() && parent.join("b.txt").exists());
     }
 }

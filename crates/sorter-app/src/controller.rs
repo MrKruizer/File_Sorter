@@ -10,9 +10,10 @@ use std::time::{Duration, Instant};
 use chrono::Local;
 use slint::{ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel, Weak};
 use sorter_core::autosort::parse_daily_schedule;
+use sorter_core::backups::cleanup_old_backups;
 use sorter_core::batch::{
-    build_batch_plan, execute_batch_plan, BatchExecProgress, BatchExecutionOutcome,
-    BatchExecutionReport, BatchFolderError, BatchSortPlan,
+    build_batch_plan_with_progress, execute_batch_plan, BatchExecProgress, BatchExecutionOutcome,
+    BatchExecutionReport, BatchFolderError, BatchPlanProgress, BatchSortPlan,
 };
 use sorter_core::classify::FileType;
 use sorter_core::config::{
@@ -28,9 +29,10 @@ use sorter_core::overview::{load_day, scan_overview, DayContents, DayEntry, DayK
 use sorter_core::path_guard::{missing_path_entries, PathGuard};
 use sorter_core::paths::{normalize_path, path_key, DataPaths};
 use sorter_core::plan::{
-    build_plan, ConflictChoice, PlanItem, PlanSkipReason, PlanSummary, Resolution, SortPlan,
+    build_plan_with_progress, ConflictChoice, PlanItem, PlanSkipReason, PlanSummary, Resolution,
+    SortPlan,
 };
-use sorter_core::scan::{EntryKind, SkipReason};
+use sorter_core::scan::{EntryKind, ScanProgress, SkipReason};
 use sorter_core::search::duplicates::{
     find_duplicates, DuplicatePhase, DuplicateProgress, DuplicateReport,
 };
@@ -103,6 +105,8 @@ enum SearchOutcome {
 enum WorkerEvent {
     PlanDone(Result<SortPlan, CoreError>),
     BatchPlanDone(Result<BatchSortPlan, CoreError>),
+    AnalyzeProgress(ScanProgress),
+    BatchAnalyzeProgress(BatchPlanProgress),
     Progress(ExecProgress),
     BatchProgress(BatchExecProgress),
     ExecuteDone(Result<OperationRecord, CoreError>),
@@ -507,6 +511,32 @@ impl Controller {
                 state.config.advanced.log_level
             ),
         );
+        match cleanup_old_backups(&state.paths, state.config.advanced.keep_backups_days) {
+            Ok(report) => {
+                if report.removed_entries > 0 || report.errors > 0 {
+                    log_event(
+                        &state,
+                        if report.errors > 0 {
+                            LogLevel::Warn
+                        } else {
+                            LogLevel::Info
+                        },
+                        &format!(
+                            "backups cleanup: removed={} files={} bytes={} errors={}",
+                            report.removed_entries,
+                            report.removed_files,
+                            report.bytes_freed,
+                            report.errors
+                        ),
+                    );
+                }
+            }
+            Err(err) => log_event(
+                &state,
+                LogLevel::Warn,
+                &format!("backups cleanup failed: {err}"),
+            ),
+        }
         Self {
             state: Rc::new(RefCell::new(state)),
             timer: Rc::new(Timer::default()),
@@ -1619,8 +1649,9 @@ impl Controller {
             );
             let tx = state.tx.clone();
             let guard = state.guard.clone();
+            let cancel = Arc::new(AtomicBool::new(false));
             state.job = Some(JobKind::Analyze);
-            state.cancel = Some(Arc::new(AtomicBool::new(false)));
+            state.cancel = Some(Arc::clone(&cancel));
             state.plan = None;
             state.batch_plan = None;
             state.result = None;
@@ -1628,7 +1659,10 @@ impl Controller {
             state.progress_total = 0;
             state.progress_current = None;
             std::thread::spawn(move || {
-                let result = build_plan(&path, &settings, &guard);
+                let result =
+                    build_plan_with_progress(&path, &settings, &guard, &cancel, &mut |event| {
+                        let _ = tx.send(WorkerEvent::AnalyzeProgress(event));
+                    });
                 let _ = tx.send(WorkerEvent::PlanDone(result));
             });
             true
@@ -1662,8 +1696,9 @@ impl Controller {
             let tx = state.tx.clone();
             let guard = state.guard.clone();
             let config = state.config.clone();
+            let cancel = Arc::new(AtomicBool::new(false));
             state.job = Some(JobKind::Analyze);
-            state.cancel = Some(Arc::new(AtomicBool::new(false)));
+            state.cancel = Some(Arc::clone(&cancel));
             state.plan = None;
             state.batch_plan = None;
             state.result = None;
@@ -1671,7 +1706,15 @@ impl Controller {
             state.progress_total = 0;
             state.progress_current = None;
             std::thread::spawn(move || {
-                let result = build_batch_plan(&folders, &config, &guard);
+                let result = build_batch_plan_with_progress(
+                    &folders,
+                    &config,
+                    &guard,
+                    &cancel,
+                    &mut |event| {
+                        let _ = tx.send(WorkerEvent::BatchAnalyzeProgress(event));
+                    },
+                );
                 let _ = tx.send(WorkerEvent::BatchPlanDone(result));
             });
             true
@@ -4972,6 +5015,27 @@ fn folder_lang_index(language: FolderLanguage) -> i32 {
 fn apply_events(state: &mut AppState, events: Vec<WorkerEvent>) {
     for event in events {
         match event {
+            WorkerEvent::AnalyzeProgress(progress) => {
+                state.progress_done = progress.done;
+                state.progress_total = progress.total;
+                state.progress_current = progress.current;
+            }
+            WorkerEvent::BatchAnalyzeProgress(progress) => {
+                state.progress_done = progress.done;
+                state.progress_total = progress.total;
+                let label = folder_label(&progress.folder);
+                let mut text = format!(
+                    "{}/{} · {}",
+                    progress.folder_index + 1,
+                    progress.folders_total,
+                    label
+                );
+                if let Some(current) = &progress.current {
+                    text.push_str(" · ");
+                    text.push_str(current);
+                }
+                state.progress_current = Some(text);
+            }
             WorkerEvent::PlanDone(Ok(plan)) => {
                 let summary = plan.summary();
                 let items = plan.items.len();
@@ -4997,6 +5061,18 @@ fn apply_events(state: &mut AppState, events: Vec<WorkerEvent>) {
                         summary.skipped_scan + summary.skipped_plan
                     ),
                 );
+            }
+            WorkerEvent::PlanDone(Err(CoreError::Cancelled)) => {
+                state.plan = None;
+                state.batch_plan = None;
+                state.job = None;
+                state.cancel = None;
+                state.progress_done = 0;
+                state.progress_total = 0;
+                state.progress_current = None;
+                let s = Strings::load(state.language);
+                state.result = Some((s.text("sort_analyze_cancelled"), 2));
+                log_event(state, LogLevel::Info, "sort analyze cancelled");
             }
             WorkerEvent::PlanDone(Err(err)) => {
                 state.plan = None;
@@ -5039,6 +5115,18 @@ fn apply_events(state: &mut AppState, events: Vec<WorkerEvent>) {
                         summary.conflicts_pending
                     ),
                 );
+            }
+            WorkerEvent::BatchPlanDone(Err(CoreError::Cancelled)) => {
+                state.plan = None;
+                state.batch_plan = None;
+                state.job = None;
+                state.cancel = None;
+                state.progress_done = 0;
+                state.progress_total = 0;
+                state.progress_current = None;
+                let s = Strings::load(state.language);
+                state.result = Some((s.text("sort_batch_analyze_cancelled"), 2));
+                log_event(state, LogLevel::Info, "batch sort analyze cancelled");
             }
             WorkerEvent::BatchPlanDone(Err(err)) => {
                 state.plan = None;
@@ -6301,10 +6389,14 @@ fn refresh_all(app: &AppWindow, state: &AppState) {
     app.set_progress(progress);
     let progress_text = if busy {
         if let Some(current) = &state.progress_current {
-            format!(
-                "{} / {} · {}",
-                state.progress_done, state.progress_total, current
-            )
+            if state.progress_total > 0 {
+                format!(
+                    "{} / {} · {}",
+                    state.progress_done, state.progress_total, current
+                )
+            } else {
+                current.clone()
+            }
         } else if state.job == Some(JobKind::Analyze) {
             if state.batch_mode {
                 s.text("sort_batch_analyzing")

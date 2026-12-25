@@ -1,6 +1,6 @@
 # 018. Качество: тесты, UI-снимки, тема, горячие клавиши, бенчмарки (T-018)
 
-> Примечание T-026: добавлена 9-я сцена `sort_batch_light` (и обновлены `sort_light`/`sort_dark` из-за кнопки «Пакетно…» и прокрутки сводки), а `KeyBinding`/`@keys` заменены единым `key-pressed` fallback для совместимости со Slint 1.9.2; см. [019-batch-sorting.md](019-batch-sorting.md). Исторические счётчики ниже относятся к завершению T-018.
+> Примечание T-026: добавлена 9-я сцена `sort_batch_light` (и обновлены `sort_light`/`sort_dark` из-за кнопки «Пакетно…» и прокрутки сводки), а `KeyBinding`/`@keys` заменены единым `key-pressed` fallback для совместимости со Slint 1.9.2; см. [019-batch-sorting.md](019-batch-sorting.md). Примечание T-028: добавлен 7-й интеграционный тест (`undo` с политикой `Rename` и same-volume SHA-256), 14 unit-тестов ядра (SHA-256/backup write-ahead/recovery/`.bak`/cancel-progress/`backups`), UI-снимки не менялись (9 сцен); текущие счётчики — 198 core + 7 integration + 51 app; см. [020-undo-hardening.md](020-undo-hardening.md). Исторические счётчики ниже относятся к завершению T-018.
 
 - Статус: реализовано
 - Дата: 2026-12-24
@@ -51,7 +51,8 @@
   - `ask`-конфликт: `execute_plan` отклоняется до разрешения, `resolve_conflict(Rename)` даёт `name (1).ext`;
   - `overwrite`: старый файл сохраняется в `backups/`, запись `BackupRecord` указывает на существующий файл;
   - изменённый после перемещения файл не перезаписывается откатом (`modified_after_move`);
-  - `PathGuard` блокирует каталог данных Sorter, Windows/Program Files (Windows) или `/etc` (Unix).
+  - `PathGuard` блокирует каталог данных Sorter, Windows/Program Files (Windows) или `/etc` (Unix);
+  - T-028: `undo` при политике `Rename` и занятом источнике возвращает файл в `report (1).txt`, same-volume SHA-256 сохраняется и проверяется.
 
 ### CI-подобные скрипты
 

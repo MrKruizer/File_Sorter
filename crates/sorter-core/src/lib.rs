@@ -4,6 +4,7 @@
 //! search and undo logic. It must stay independent from any GUI toolkit.
 
 pub mod autosort;
+pub mod backups;
 pub mod batch;
 pub mod classify;
 pub mod config;

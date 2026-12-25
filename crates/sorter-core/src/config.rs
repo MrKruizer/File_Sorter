@@ -601,10 +601,27 @@ pub fn load_config(path: &Path) -> LoadedConfig {
                 notice: None,
             }
         }
-        Err(ReadError::NotFound) => LoadedConfig {
-            config: AppConfig::default(),
-            notice: None,
-        },
+        Err(ReadError::NotFound) => {
+            let backup = backup_path(path);
+            match read_valid_config(&backup) {
+                Ok(config) => {
+                    // Restore the missing config file from the valid backup;
+                    // failure to rewrite it is not fatal because the loaded
+                    // configuration is still valid for this session.
+                    if let Ok(bytes) = fs::read(&backup) {
+                        let _ = atomic_write(path, &bytes, false);
+                    }
+                    LoadedConfig {
+                        config,
+                        notice: Some(ConfigNotice::RecoveredFromBackup { backup }),
+                    }
+                }
+                Err(_) => LoadedConfig {
+                    config: AppConfig::default(),
+                    notice: None,
+                },
+            }
+        }
         Err(ReadError::Invalid) => recover(path),
     }
 }
@@ -890,6 +907,49 @@ mod tests {
         ));
         assert_eq!(loaded.config, AppConfig::default());
         assert!(!file.exists());
+    }
+
+    #[test]
+    fn missing_config_recovers_from_backup() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("config.json");
+        let mut first = AppConfig::default();
+        first.ensure_folder(&dir.path().join("A")).conflict_policy = ConflictPolicy::Rename;
+        save_config(&file, &first).expect("save first");
+        let mut second = first.clone();
+        second.ensure_folder(&dir.path().join("B")).conflict_policy = ConflictPolicy::Skip;
+        save_config(&file, &second).expect("save second (creates .bak)");
+        fs::remove_file(&file).expect("remove config.json");
+
+        let loaded = load_config(&file);
+        match loaded.notice {
+            Some(ConfigNotice::RecoveredFromBackup { backup }) => {
+                assert_eq!(backup, backup_path(&file));
+            }
+            other => panic!("unexpected notice: {other:?}"),
+        }
+        assert_eq!(
+            loaded.config, first,
+            "missing config.json must be restored from .bak"
+        );
+        assert!(file.exists(), "config.json must be rewritten from .bak");
+        let restored: AppConfig =
+            serde_json::from_str(&fs::read_to_string(&file).expect("read restored")).expect("json");
+        assert_eq!(restored, first);
+    }
+
+    #[test]
+    fn missing_config_without_valid_backup_uses_defaults() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("config.json");
+        let loaded = load_config(&file);
+        assert!(loaded.notice.is_none());
+        assert_eq!(loaded.config, AppConfig::default());
+
+        fs::write(backup_path(&file), "{broken").expect("write invalid backup");
+        let loaded = load_config(&file);
+        assert!(loaded.notice.is_none());
+        assert_eq!(loaded.config, AppConfig::default());
     }
 
     #[test]

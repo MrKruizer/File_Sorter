@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 
 use chrono::{Local, SecondsFormat};
 use serde::{Deserialize, Serialize};
@@ -7,7 +8,7 @@ use uuid::Uuid;
 
 use crate::config::ConflictPolicy;
 use crate::error::CoreError;
-use crate::fsutil::{atomic_write, file_mtime_ns};
+use crate::fsutil::{atomic_write, file_mtime_ns, move_single};
 use crate::paths::DataPaths;
 use crate::scan::EntryKind;
 
@@ -202,6 +203,42 @@ impl Journal {
     }
 }
 
+enum BackupReconcile {
+    /// The backup record does not explain the state; use the normal checks.
+    NotApplicable,
+    /// The pre-move state was restored (or no backup move happened yet).
+    RestoredPreState,
+    /// The displaced target is in backup but could not be moved back.
+    RestoreFailed,
+}
+
+fn reconcile_backup(
+    source: &Path,
+    target: &Path,
+    backup: &mut Option<BackupRecord>,
+) -> BackupReconcile {
+    let Some(record) = backup.clone() else {
+        return BackupReconcile::NotApplicable;
+    };
+    let source_exists = fs::symlink_metadata(source).is_ok();
+    let target_exists = fs::symlink_metadata(target).is_ok();
+    let backup_exists = fs::symlink_metadata(&record.path).is_ok();
+    if !backup_exists && source_exists && target_exists {
+        // Crash after the write-ahead record but before the backup move.
+        *backup = None;
+        return BackupReconcile::RestoredPreState;
+    }
+    if backup_exists && source_exists && !target_exists {
+        let no_cancel = AtomicBool::new(false);
+        if move_single(&record.path, target, &no_cancel).is_ok() {
+            *backup = None;
+            return BackupReconcile::RestoredPreState;
+        }
+        return BackupReconcile::RestoreFailed;
+    }
+    BackupReconcile::NotApplicable
+}
+
 /// Reconciles `Moving` items/attachments with the file system after a crash.
 ///
 /// Returns true when the operation was changed and should be saved.
@@ -209,57 +246,89 @@ pub fn reconcile_operation(op: &mut OperationRecord) -> bool {
     let mut changed = false;
     for item in &mut op.items {
         if item.state == ItemState::Moving {
-            let source_exists = fs::symlink_metadata(&item.source).is_ok();
-            let target_exists = fs::symlink_metadata(&item.target).is_ok();
-            match (source_exists, target_exists) {
-                (false, true) => {
-                    item.state = ItemState::Moved;
-                    if let Ok(meta) = fs::symlink_metadata(&item.target) {
-                        if !meta.is_dir() {
-                            item.size = meta.len();
-                        }
-                        item.mtime_ns = file_mtime_ns(&meta);
-                    }
-                }
-                (true, false) => {
+            match reconcile_backup(&item.source, &item.target, &mut item.backup) {
+                BackupReconcile::RestoredPreState => {
                     item.state = ItemState::Planned;
+                    item.error = None;
+                    changed = true;
                 }
-                (true, true) => {
+                BackupReconcile::RestoreFailed => {
                     item.state = ItemState::Failed;
-                    item.error = Some("uncertain: both source and target exist".to_owned());
+                    item.error = Some("backup_restore_failed".to_owned());
+                    changed = true;
                 }
-                (false, false) => {
-                    item.state = ItemState::Failed;
-                    item.error = Some("lost: neither source nor target exists".to_owned());
+                BackupReconcile::NotApplicable => {
+                    let source_exists = fs::symlink_metadata(&item.source).is_ok();
+                    let target_exists = fs::symlink_metadata(&item.target).is_ok();
+                    match (source_exists, target_exists) {
+                        (false, true) => {
+                            item.state = ItemState::Moved;
+                            if let Ok(meta) = fs::symlink_metadata(&item.target) {
+                                if !meta.is_dir() {
+                                    item.size = meta.len();
+                                }
+                                item.mtime_ns = file_mtime_ns(&meta);
+                            }
+                        }
+                        (true, false) => {
+                            item.state = ItemState::Planned;
+                        }
+                        (true, true) => {
+                            item.state = ItemState::Failed;
+                            item.error = Some("uncertain: both source and target exist".to_owned());
+                        }
+                        (false, false) => {
+                            item.state = ItemState::Failed;
+                            item.error = Some("lost: neither source nor target exists".to_owned());
+                        }
+                    }
+                    changed = true;
                 }
             }
-            changed = true;
         }
         for attachment in &mut item.attachments {
             if attachment.state == ItemState::Moving {
-                let source_exists = fs::symlink_metadata(&attachment.source).is_ok();
-                let target_exists = fs::symlink_metadata(&attachment.target).is_ok();
-                match (source_exists, target_exists) {
-                    (false, true) => {
-                        attachment.state = ItemState::Moved;
-                        if let Ok(meta) = fs::symlink_metadata(&attachment.target) {
-                            attachment.size = meta.len();
-                            attachment.mtime_ns = file_mtime_ns(&meta);
+                match reconcile_backup(
+                    &attachment.source,
+                    &attachment.target,
+                    &mut attachment.backup,
+                ) {
+                    BackupReconcile::RestoredPreState => {
+                        attachment.state = ItemState::Planned;
+                        attachment.error = None;
+                        changed = true;
+                    }
+                    BackupReconcile::RestoreFailed => {
+                        attachment.state = ItemState::Failed;
+                        attachment.error = Some("backup_restore_failed".to_owned());
+                        changed = true;
+                    }
+                    BackupReconcile::NotApplicable => {
+                        let source_exists = fs::symlink_metadata(&attachment.source).is_ok();
+                        let target_exists = fs::symlink_metadata(&attachment.target).is_ok();
+                        match (source_exists, target_exists) {
+                            (false, true) => {
+                                attachment.state = ItemState::Moved;
+                                if let Ok(meta) = fs::symlink_metadata(&attachment.target) {
+                                    attachment.size = meta.len();
+                                    attachment.mtime_ns = file_mtime_ns(&meta);
+                                }
+                            }
+                            (true, false) => attachment.state = ItemState::Planned,
+                            (true, true) => {
+                                attachment.state = ItemState::Failed;
+                                attachment.error =
+                                    Some("uncertain: both source and target exist".to_owned());
+                            }
+                            (false, false) => {
+                                attachment.state = ItemState::Failed;
+                                attachment.error =
+                                    Some("lost: neither source nor target exists".to_owned());
+                            }
                         }
-                    }
-                    (true, false) => attachment.state = ItemState::Planned,
-                    (true, true) => {
-                        attachment.state = ItemState::Failed;
-                        attachment.error =
-                            Some("uncertain: both source and target exist".to_owned());
-                    }
-                    (false, false) => {
-                        attachment.state = ItemState::Failed;
-                        attachment.error =
-                            Some("lost: neither source nor target exists".to_owned());
+                        changed = true;
                     }
                 }
-                changed = true;
             }
         }
     }
@@ -441,6 +510,54 @@ mod tests {
             .error
             .as_deref()
             .is_some_and(|e| e.contains("uncertain")));
+    }
+
+    #[test]
+    fn reconcile_restores_backup_when_target_was_displaced() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = dir.path().join("source.txt");
+        let target = dir.path().join("target.txt");
+        let backup_path = dir.path().join("backup.txt");
+        fs::write(&source, b"new").expect("write source");
+        fs::write(&backup_path, b"old").expect("write backup");
+        let mut op = sample_op("20261221-120000-aaaa");
+        op.items[0].source = source.clone();
+        op.items[0].target = target.clone();
+        op.items[0].state = ItemState::Moving;
+        op.items[0].backup = Some(BackupRecord {
+            path: backup_path.clone(),
+            size: 3,
+            sha256: None,
+        });
+        assert!(reconcile_operation(&mut op));
+        assert_eq!(op.items[0].state, ItemState::Planned);
+        assert!(op.items[0].backup.is_none());
+        assert_eq!(fs::read(&target).expect("target restored"), b"old");
+        assert_eq!(fs::read(&source).expect("source untouched"), b"new");
+        assert!(!backup_path.exists());
+    }
+
+    #[test]
+    fn reconcile_clears_backup_record_when_backup_move_never_happened() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = dir.path().join("source.txt");
+        let target = dir.path().join("target.txt");
+        let backup_path = dir.path().join("missing-backup.txt");
+        fs::write(&source, b"new").expect("write source");
+        fs::write(&target, b"old").expect("write target");
+        let mut op = sample_op("20261221-120000-aaaa");
+        op.items[0].source = source;
+        op.items[0].target = target.clone();
+        op.items[0].state = ItemState::Moving;
+        op.items[0].backup = Some(BackupRecord {
+            path: backup_path,
+            size: 3,
+            sha256: None,
+        });
+        assert!(reconcile_operation(&mut op));
+        assert_eq!(op.items[0].state, ItemState::Planned);
+        assert!(op.items[0].backup.is_none());
+        assert_eq!(fs::read(&target).expect("target untouched"), b"old");
     }
 
     #[test]

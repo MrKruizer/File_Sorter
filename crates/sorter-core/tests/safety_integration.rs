@@ -323,3 +323,26 @@ fn batch_sort_in_temp_creates_separate_journal_entries_and_undoes_each_folder() 
     .expect("undo second folder");
     assert_eq!(read_file(&second.join("second.txt")), "second body");
 }
+
+#[test]
+fn undo_rename_policy_restores_into_free_name_and_verifies_same_volume_hash() {
+    let (_temp, root, data, guard, mut settings) = temp_workspace();
+    settings.conflict_policy = ConflictPolicy::Rename;
+    write_file(&root.join("report.txt"), "original");
+    let plan = build_plan(&root, &settings, &guard).expect("plan");
+    let target = target_for(&plan, "report.txt");
+    let operation =
+        execute_plan(&plan, &data, &AtomicBool::new(false), &mut |_| {}).expect("execute");
+    assert!(
+        operation.items[0].sha256.is_some(),
+        "same-volume move stores SHA-256"
+    );
+
+    write_file(&root.join("report.txt"), "occupied source");
+    let undone = undo_operation(&operation.id, &data, &AtomicBool::new(false), &mut |_| {})
+        .expect("undo with rename policy");
+    assert_eq!(undone.status, OperationStatus::Completed);
+    assert_eq!(read_file(&root.join("report.txt")), "occupied source");
+    assert_eq!(read_file(&root.join("report (1).txt")), "original");
+    assert!(!target.exists());
+}

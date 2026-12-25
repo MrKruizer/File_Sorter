@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::fs::{self, Metadata};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
@@ -83,6 +84,14 @@ pub struct ScanResult {
     pub entries: Vec<ScannedEntry>,
     pub skipped: Vec<SkippedEntry>,
     pub total_seen: usize,
+}
+
+/// Progress reported while scanning/classifying a folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanProgress {
+    pub done: usize,
+    pub total: usize,
+    pub current: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -275,6 +284,24 @@ pub fn scan_parent(
     settings: &FolderSettings,
     guard: &PathGuard,
 ) -> Result<ScanResult, CoreError> {
+    let cancel = AtomicBool::new(false);
+    scan_parent_with_progress(parent, settings, guard, &cancel, &mut |_| {})
+}
+
+/// Scans `parent` with cancellation checks and per-entry progress.
+///
+/// Cancellation returns [`CoreError::Cancelled`] without modifying the file
+/// system. The existing `scan_parent` is a wrapper with no cancellation.
+pub fn scan_parent_with_progress(
+    parent: &Path,
+    settings: &FolderSettings,
+    guard: &PathGuard,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(ScanProgress),
+) -> Result<ScanResult, CoreError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(CoreError::Cancelled);
+    }
     let parent = normalize_path(parent);
     guard
         .check(&parent)
@@ -296,6 +323,9 @@ pub fn scan_parent(
     let mut total_seen = 0usize;
 
     for entry in fs::read_dir(&parent)? {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(CoreError::Cancelled);
+        }
         let entry = entry?;
         total_seen += 1;
         let path = entry.path();
@@ -354,6 +384,9 @@ pub fn scan_parent(
         .iter()
         .filter(|entry| !entry.is_dir && !is_temp_name(&entry.name))
     {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(CoreError::Cancelled);
+        }
         let file_type = classify_name(&entry.name, &settings.type_overrides);
         let status = hidden_or_system(&entry.name, &entry.meta)
             .map(hidden_reason)
@@ -368,7 +401,19 @@ pub fn scan_parent(
     let mut entries: Vec<ScannedEntry> = Vec::new();
 
     // Pass 1: directories and regular (non-temporary) files.
-    for entry in &raw {
+    let total = raw.len();
+    for (index, entry) in raw.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(CoreError::Cancelled);
+        }
+        progress(ScanProgress {
+            done: index + 1,
+            total,
+            current: Some(entry.name.clone()),
+        });
+        if cancel.load(Ordering::Relaxed) {
+            return Err(CoreError::Cancelled);
+        }
         if entry.is_dir {
             if let Some(kind) = hidden_or_system(&entry.name, &entry.meta) {
                 skipped.push(SkippedEntry {
@@ -470,6 +515,9 @@ pub fn scan_parent(
 
     // Pass 2: temporary files attach to their permanent file (which already has an entry).
     for entry in &raw {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(CoreError::Cancelled);
+        }
         if entry.is_dir || !is_temp_name(&entry.name) {
             continue;
         }
@@ -1002,5 +1050,36 @@ mod tests {
         let file = parent.join("file.txt");
         write_file(&file, b"x");
         assert!(scan_parent(&file, &FolderSettings::new(&parent), &guard).is_err());
+    }
+
+    #[test]
+    fn scan_with_progress_reports_entries_and_honours_cancel() {
+        let (_base, parent, guard) = setup();
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            write_file(&parent.join(name), b"x");
+        }
+        let settings = FolderSettings::new(&parent);
+        let cancel = AtomicBool::new(false);
+        let mut events = Vec::new();
+        let result = scan_parent_with_progress(&parent, &settings, &guard, &cancel, &mut |event| {
+            events.push(event);
+        })
+        .expect("scan");
+        assert_eq!(result.entries.len(), 3);
+        assert_eq!(events.len(), 3);
+        assert_eq!(events.last().expect("last").done, 3);
+        assert_eq!(events.last().expect("last").total, 3);
+        assert!(events
+            .iter()
+            .any(|event| event.current.as_deref() == Some("b.txt")));
+
+        let cancel = AtomicBool::new(false);
+        let result = scan_parent_with_progress(&parent, &settings, &guard, &cancel, &mut |event| {
+            if event.done == 1 {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        });
+        assert!(matches!(result, Err(CoreError::Cancelled)));
+        assert!(parent.join("a.txt").exists());
     }
 }

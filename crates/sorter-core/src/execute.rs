@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::config::ConflictPolicy;
 use crate::error::CoreError;
-use crate::fsutil::{file_mtime_ns, move_single};
+use crate::fsutil::{file_mtime_ns, move_single, sha256_file};
 use crate::journal::{
     timestamp_now, AttachmentRecord, BackupRecord, ItemState, Journal, JournalItem, OperationKind,
     OperationRecord, OperationStatus,
@@ -97,7 +97,20 @@ fn plan_to_journal_items(plan: &SortPlan) -> Vec<JournalItem> {
         .collect()
 }
 
-fn backup_target(
+fn backup_record_mut(
+    op: &mut OperationRecord,
+    item_idx: usize,
+    attachment_idx: Option<usize>,
+) -> &mut Option<BackupRecord> {
+    match attachment_idx {
+        Some(index) => &mut op.items[item_idx].attachments[index].backup,
+        None => &mut op.items[item_idx].backup,
+    }
+}
+
+/// Computes the backup path/metadata and writes `BackupRecord` to the journal
+/// *before* the displaced target is moved (write-ahead).
+fn write_backup_record(
     op: &mut OperationRecord,
     item_idx: usize,
     attachment_idx: Option<usize>,
@@ -117,24 +130,95 @@ fn backup_target(
         None => format!("{}-{}", op.items[item_idx].n, base),
     };
     let backup_path = backup_dir.join(file_name);
-    let outcome = move_single(target, &backup_path, cancel)?;
-    let meta = fs::symlink_metadata(&backup_path).ok();
-    let size = if meta.as_ref().is_some_and(|meta| meta.is_dir()) {
-        0
+    let meta = fs::symlink_metadata(target)?;
+    let is_dir = meta.is_dir();
+    let size = if is_dir { 0 } else { meta.len() };
+    let sha256 = if is_dir {
+        None
     } else {
-        meta.as_ref().map(|meta| meta.len()).unwrap_or(outcome.size)
+        Some(sha256_file(target, cancel)?)
     };
     let record = BackupRecord {
         path: backup_path,
         size,
-        sha256: outcome.sha256,
+        sha256,
     };
-    match attachment_idx {
-        Some(index) => op.items[item_idx].attachments[index].backup = Some(record.clone()),
-        None => op.items[item_idx].backup = Some(record.clone()),
+    *backup_record_mut(op, item_idx, attachment_idx) = Some(record.clone());
+    if let Err(err) = journal.save_operation(op) {
+        *backup_record_mut(op, item_idx, attachment_idx) = None;
+        return Err(err);
     }
-    journal.save_operation(op)?;
     Ok(record)
+}
+
+fn move_backup_target(
+    op: &mut OperationRecord,
+    item_idx: usize,
+    attachment_idx: Option<usize>,
+    target: &Path,
+    record: &BackupRecord,
+    journal: &Journal,
+    cancel: &AtomicBool,
+) -> Result<BackupRecord, CoreError> {
+    match move_single(target, &record.path, cancel) {
+        Ok(outcome) => {
+            let meta = fs::symlink_metadata(&record.path).ok();
+            let is_dir = meta.as_ref().is_some_and(|meta| meta.is_dir());
+            let size = if is_dir {
+                0
+            } else {
+                meta.as_ref().map(|meta| meta.len()).unwrap_or(outcome.size)
+            };
+            let updated = BackupRecord {
+                path: record.path.clone(),
+                size,
+                sha256: outcome.sha256.or_else(|| record.sha256.clone()),
+            };
+            *backup_record_mut(op, item_idx, attachment_idx) = Some(updated.clone());
+            journal.save_operation(op)?;
+            Ok(updated)
+        }
+        Err(err) => {
+            let backup_exists = path_exists(&record.path);
+            let target_exists = path_exists(target);
+            let mut keep_record = false;
+            if backup_exists && !target_exists {
+                // The move may have partially succeeded (for example the
+                // source removal failed). Try to put the target back so the
+                // failed operation leaves the pre-state intact.
+                let no_cancel = AtomicBool::new(false);
+                if move_single(&record.path, target, &no_cancel).is_err() {
+                    keep_record = true;
+                }
+            }
+            if !keep_record {
+                *backup_record_mut(op, item_idx, attachment_idx) = None;
+                let _ = journal.save_operation(op);
+            }
+            Err(err)
+        }
+    }
+}
+
+fn backup_target(
+    op: &mut OperationRecord,
+    item_idx: usize,
+    attachment_idx: Option<usize>,
+    target: &Path,
+    paths: &DataPaths,
+    journal: &Journal,
+    cancel: &AtomicBool,
+) -> Result<BackupRecord, CoreError> {
+    let record = write_backup_record(op, item_idx, attachment_idx, target, paths, journal, cancel)?;
+    move_backup_target(
+        op,
+        item_idx,
+        attachment_idx,
+        target,
+        &record,
+        journal,
+        cancel,
+    )
 }
 
 fn execute_item(
@@ -203,10 +287,12 @@ fn execute_item(
         Err(err) => {
             op.items[idx].state = ItemState::Failed;
             op.items[idx].error = Some(err.to_string());
-            if let Some(backup) = op.items[idx].backup.take() {
+            if let Some(backup) = op.items[idx].backup.clone() {
                 if !path_exists(&target) {
                     let no_cancel = AtomicBool::new(false);
-                    let _ = move_single(&backup.path, &target, &no_cancel);
+                    if move_single(&backup.path, &target, &no_cancel).is_ok() {
+                        op.items[idx].backup = None;
+                    }
                 }
             }
             journal.save_operation(op)?;
@@ -301,10 +387,12 @@ fn execute_item(
                 let attachment = &mut op.items[idx].attachments[attachment_idx];
                 attachment.state = ItemState::Failed;
                 attachment.error = Some(err.to_string());
-                if let Some(backup) = attachment.backup.take() {
+                if let Some(backup) = attachment.backup.clone() {
                     if !path_exists(&attachment_target) {
                         let no_cancel = AtomicBool::new(false);
-                        let _ = move_single(&backup.path, &attachment_target, &no_cancel);
+                        if move_single(&backup.path, &attachment_target, &no_cancel).is_ok() {
+                            attachment.backup = None;
+                        }
                     }
                 }
                 journal.save_operation(op)?;
@@ -582,6 +670,90 @@ mod tests {
         assert_eq!(backup.size, 3);
         assert_eq!(fs::read(&backup.path).expect("backup"), b"old");
         assert!(backup.path.starts_with(fx.paths.backups_dir()));
+        let expected_old = sha256_file(&backup.path, &AtomicBool::new(false)).expect("hash old");
+        assert_eq!(backup.sha256.as_deref(), Some(expected_old.as_str()));
+        let expected_new =
+            sha256_file(&docs.join("a.txt"), &AtomicBool::new(false)).expect("hash new");
+        assert_eq!(op.items[0].sha256.as_deref(), Some(expected_new.as_str()));
+    }
+
+    #[test]
+    fn backup_record_is_written_before_displaced_target_moves() {
+        let fx = setup();
+        let source = fx.parent.join("a.txt");
+        write_file(&source, b"new");
+        set_mtime(&source, 1_600_000_000);
+        let docs = day_dir(&fx.parent, "Текстовые документы");
+        let target = docs.join("a.txt");
+        write_file(&target, b"old");
+        let mut settings = FolderSettings::new(&fx.parent);
+        settings.conflict_policy = ConflictPolicy::Overwrite;
+        let plan = build_plan(&fx.parent, &settings, &fx.guard).expect("plan");
+        let journal = Journal::new(&fx.paths);
+        let mut op = OperationRecord::new(
+            journal.new_operation_id(),
+            OperationKind::Sort,
+            None,
+            fx.parent.clone(),
+            ConflictPolicy::Overwrite,
+            plan_to_journal_items(&plan),
+        );
+        let item_idx = plan
+            .items
+            .iter()
+            .position(|item| item.name == "a.txt")
+            .expect("a item");
+        let cancel = AtomicBool::new(false);
+        let record = write_backup_record(
+            &mut op, item_idx, None, &target, &fx.paths, &journal, &cancel,
+        )
+        .expect("write-ahead backup record");
+        assert!(
+            target.exists(),
+            "BackupRecord must be journaled before the target is moved"
+        );
+        assert!(!record.path.exists());
+        assert_eq!(
+            record.sha256.as_deref(),
+            Some(sha256_file(&target, &cancel).expect("hash old").as_str())
+        );
+        let loaded = journal.load_operation(&op.id).expect("journaled op");
+        assert_eq!(
+            loaded.items[item_idx]
+                .backup
+                .as_ref()
+                .map(|backup| &backup.path),
+            Some(&record.path),
+            "journal contains the backup path before the move"
+        );
+
+        let moved =
+            move_backup_target(&mut op, item_idx, None, &target, &record, &journal, &cancel)
+                .expect("move to backup");
+        assert!(!target.exists());
+        assert_eq!(fs::read(&moved.path).expect("backup"), b"old");
+        assert_eq!(moved.sha256, record.sha256);
+    }
+
+    #[test]
+    fn overwrite_failure_restores_backup_and_clears_record() {
+        let fx = setup();
+        let source = fx.parent.join("a.txt");
+        write_file(&source, b"new");
+        set_mtime(&source, 1_600_000_000);
+        let docs = day_dir(&fx.parent, "Текстовые документы");
+        let target = docs.join("a.txt");
+        write_file(&target, b"old");
+        let mut settings = FolderSettings::new(&fx.parent);
+        settings.conflict_policy = ConflictPolicy::Overwrite;
+        let plan = build_plan(&fx.parent, &settings, &fx.guard).expect("plan");
+        fs::remove_file(&source).expect("remove source before execute");
+        let op =
+            execute_plan(&plan, &fx.paths, &AtomicBool::new(false), &mut |_| {}).expect("execute");
+        assert_eq!(op.status, OperationStatus::Failed);
+        assert_eq!(op.items[0].state, ItemState::Failed);
+        assert!(op.items[0].backup.is_none());
+        assert_eq!(fs::read(&target).expect("target restored"), b"old");
     }
 
     #[test]

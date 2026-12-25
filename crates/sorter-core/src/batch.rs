@@ -20,8 +20,10 @@ use crate::journal::{OperationRecord, OperationStatus};
 use crate::path_guard::{current_path_entries, PathGuard};
 use crate::paths::{normalize_path, path_key, DataPaths};
 use crate::plan::{
-    build_plan_with_path_entries, ConflictChoice, PlanItem, PlanSummary, Resolution, SortPlan,
+    build_plan_with_path_entries_progress, ConflictChoice, PlanItem, PlanSummary, Resolution,
+    SortPlan,
 };
+use crate::scan::ScanProgress;
 
 /// Per-folder analysis error in a batch plan.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -179,6 +181,17 @@ impl BatchSortPlan {
     }
 }
 
+/// Progress of a batch analysis (folder and per-entry scan progress).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchPlanProgress {
+    pub folder_index: usize,
+    pub folders_total: usize,
+    pub folder: PathBuf,
+    pub done: usize,
+    pub total: usize,
+    pub current: Option<String>,
+}
+
 /// Aggregated progress of a batch execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BatchExecProgress {
@@ -254,26 +267,90 @@ pub fn build_batch_plan(
     config: &AppConfig,
     guard: &PathGuard,
 ) -> Result<BatchSortPlan, CoreError> {
-    let path_entries = current_path_entries();
-    build_batch_plan_with_path_entries(folders, config, guard, &path_entries)
+    let cancel = AtomicBool::new(false);
+    build_batch_plan_with_progress(folders, config, guard, &cancel, &mut |_| {})
 }
 
+/// Builds a batch plan with cancellation checks between folders (and inside
+/// every folder scan) and aggregated progress events.
+///
+/// Cancellation returns [`CoreError::Cancelled`] without returning a partial
+/// batch plan.
+pub fn build_batch_plan_with_progress(
+    folders: &[PathBuf],
+    config: &AppConfig,
+    guard: &PathGuard,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(BatchPlanProgress),
+) -> Result<BatchSortPlan, CoreError> {
+    let path_entries = current_path_entries();
+    build_batch_plan_with_path_entries_progress(
+        folders,
+        config,
+        guard,
+        &path_entries,
+        cancel,
+        progress,
+    )
+}
+
+#[cfg(test)]
 pub(crate) fn build_batch_plan_with_path_entries(
     folders: &[PathBuf],
     config: &AppConfig,
     guard: &PathGuard,
     path_entries: &[PathBuf],
 ) -> Result<BatchSortPlan, CoreError> {
+    let cancel = AtomicBool::new(false);
+    build_batch_plan_with_path_entries_progress(
+        folders,
+        config,
+        guard,
+        path_entries,
+        &cancel,
+        &mut |_| {},
+    )
+}
+
+pub(crate) fn build_batch_plan_with_path_entries_progress(
+    folders: &[PathBuf],
+    config: &AppConfig,
+    guard: &PathGuard,
+    path_entries: &[PathBuf],
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(BatchPlanProgress),
+) -> Result<BatchSortPlan, CoreError> {
     let mut seen = HashSet::new();
-    let mut entries = Vec::new();
+    let mut unique_folders = Vec::new();
     for raw in folders {
         if raw.as_os_str().is_empty() {
             continue;
         }
         let folder = normalize_path(raw);
         let key = path_key(&folder);
-        if !seen.insert(key) {
-            continue;
+        if seen.insert(key) {
+            unique_folders.push(folder);
+        }
+    }
+    if unique_folders.is_empty() {
+        return Err(CoreError::InvalidInput("no folders selected".to_owned()));
+    }
+    let folders_total = unique_folders.len();
+    let mut entries = Vec::with_capacity(folders_total);
+    for (folder_index, folder) in unique_folders.into_iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(CoreError::Cancelled);
+        }
+        progress(BatchPlanProgress {
+            folder_index,
+            folders_total,
+            folder: folder.clone(),
+            done: 0,
+            total: 0,
+            current: None,
+        });
+        if cancel.load(Ordering::Relaxed) {
+            return Err(CoreError::Cancelled);
         }
         let result = if let Err(block) = guard.check(&folder) {
             let reason = block.reason().to_owned();
@@ -288,19 +365,37 @@ pub(crate) fn build_batch_plan_with_path_entries(
                 .folder(&folder)
                 .cloned()
                 .unwrap_or_else(|| FolderSettings::new(&folder));
-            build_plan_with_path_entries(&folder, &settings, guard, path_entries).map_err(|err| {
-                match err {
-                    CoreError::BlockedPath { path, reason } => {
-                        BatchFolderError::Blocked { path, reason }
-                    }
-                    other => BatchFolderError::Failed(other.to_string()),
+            let progress_folder = folder.clone();
+            let mut folder_progress = |scan: ScanProgress| {
+                progress(BatchPlanProgress {
+                    folder_index,
+                    folders_total,
+                    folder: progress_folder.clone(),
+                    done: scan.done,
+                    total: scan.total,
+                    current: scan.current,
+                });
+            };
+            match build_plan_with_path_entries_progress(
+                &folder,
+                &settings,
+                guard,
+                path_entries,
+                cancel,
+                &mut folder_progress,
+            ) {
+                Ok(plan) => Ok(plan),
+                Err(CoreError::Cancelled) => return Err(CoreError::Cancelled),
+                Err(CoreError::BlockedPath { path, reason }) => {
+                    Err(BatchFolderError::Blocked { path, reason })
                 }
-            })
+                Err(other) => Err(BatchFolderError::Failed(other.to_string())),
+            }
         };
         entries.push(BatchFolderEntry { folder, result });
     }
-    if entries.is_empty() {
-        return Err(CoreError::InvalidInput("no folders selected".to_owned()));
+    if cancel.load(Ordering::Relaxed) {
+        return Err(CoreError::Cancelled);
     }
     Ok(BatchSortPlan {
         id: Uuid::new_v4(),
@@ -827,5 +922,47 @@ mod tests {
         let fx = fixture();
         let err = build_batch_plan(&[], &fx.config, &fx.guard).expect_err("empty batch must fail");
         assert!(matches!(err, CoreError::InvalidInput(_)));
+    }
+
+    #[test]
+    fn batch_analysis_reports_progress_and_cancels() {
+        let fx = fixture();
+        write_file(&fx.one.join("one.txt"), b"one");
+        write_file(&fx.two.join("two.txt"), b"two");
+        let cancel = AtomicBool::new(false);
+        let mut events = Vec::new();
+        let plan = build_batch_plan_with_progress(
+            &[fx.one.clone(), fx.two.clone()],
+            &fx.config,
+            &fx.guard,
+            &cancel,
+            &mut |event| events.push(event),
+        )
+        .expect("batch plan");
+        assert_eq!(plan.ready_folders(), 2);
+        assert!(events.iter().any(|event| {
+            event.folder_index == 1
+                && event.folders_total == 2
+                && event.current.as_deref() == Some("two.txt")
+        }));
+        assert!(events
+            .iter()
+            .any(|event| event.folder_index == 0 && event.current.as_deref() == Some("one.txt")));
+
+        let cancel = AtomicBool::new(false);
+        let result = build_batch_plan_with_progress(
+            &[fx.one.clone(), fx.two.clone()],
+            &fx.config,
+            &fx.guard,
+            &cancel,
+            &mut |event| {
+                if event.folder_index == 0 && event.current.is_some() {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            },
+        );
+        assert!(matches!(result, Err(CoreError::Cancelled)));
+        assert!(fx.one.join("one.txt").exists());
+        assert!(fx.two.join("two.txt").exists());
     }
 }
